@@ -1,0 +1,25 @@
+[package]
+name = "cascade-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cascade"
+path = "src/main.rs"
+
+[dependencies]
+cascade-core.workspace = true
+cascade-state.workspace = true
+cascade-stream.workspace = true
+cascade-olap.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
