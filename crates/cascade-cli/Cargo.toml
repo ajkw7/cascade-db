@@ -16,6 +16,7 @@ cascade-olap.workspace = true
 arrow.workspace = true
 parquet.workspace = true
 clap.workspace = true
+crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

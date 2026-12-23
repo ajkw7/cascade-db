@@ -53,7 +53,13 @@ impl SstBuilder {
     }
 
     /// Writes `entries` (assumed sorted by `(cf ASC, key ASC, seq DESC)`) to `path`.
-    pub fn build(&self, id: u64, level: u32, path: &Path, entries: &[InternalEntry]) -> Result<SstMeta> {
+    pub fn build(
+        &self,
+        id: u64,
+        level: u32,
+        path: &Path,
+        entries: &[InternalEntry],
+    ) -> Result<SstMeta> {
         let mut bloom = BloomFilter::new(entries.len().max(1), self.bloom_bits_per_key);
         let mut file = File::create(path)?;
         let mut offset = 0u64;
@@ -293,8 +299,18 @@ impl SstReader {
     ) -> bool {
         match (&self.min_key, &self.max_key) {
             (Some(min_k), Some(max_k)) => {
-                let cmp_min = cmp_cf_key(min_k.0.as_slice(), min_k.1.as_slice(), &other_max.0, &other_max.1);
-                let cmp_max = cmp_cf_key(max_k.0.as_slice(), max_k.1.as_slice(), &other_min.0, &other_min.1);
+                let cmp_min = cmp_cf_key(
+                    min_k.0.as_slice(),
+                    min_k.1.as_slice(),
+                    &other_max.0,
+                    &other_max.1,
+                );
+                let cmp_max = cmp_cf_key(
+                    max_k.0.as_slice(),
+                    max_k.1.as_slice(),
+                    &other_min.0,
+                    &other_min.1,
+                );
                 cmp_min != Ordering::Greater && cmp_max != Ordering::Less
             }
             _ => false,
@@ -318,9 +334,9 @@ impl SstReader {
         }
 
         // Binary search the first block whose last key >= (cf, key).
-        let block_idx = self.index.partition_point(|bi| {
-            cmp_cf_key(&bi.last_cf, &bi.last_key, cf, key) == Ordering::Less
-        });
+        let block_idx = self
+            .index
+            .partition_point(|bi| cmp_cf_key(&bi.last_cf, &bi.last_key, cf, key) == Ordering::Less);
         if block_idx >= self.index.len() {
             return Ok(None);
         }

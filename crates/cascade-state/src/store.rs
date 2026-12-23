@@ -1,13 +1,16 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use cascade_core::durable::{sync_dir, sync_file, write_and_sync};
 use cascade_core::{CascadeError, Result};
 
-use crate::manifest::{ManifestState, SstMeta, write_and_sync};
+use crate::manifest::{ManifestState, SstMeta};
 use crate::sstable::{InternalEntry, SstBuilder, SstReader};
 use crate::wal::{WalReader, WalRecord, WalWriter};
 
@@ -146,8 +149,10 @@ impl LsmStateStore {
         self.manifest.next_seq += 1;
         self.wal.append_put(seq, cf, key, value)?;
         self.memtable_bytes += cf.len() + key.len() + value.len();
-        self.memtable
-            .insert((cf.as_bytes().to_vec(), key.to_vec(), Reverse(seq)), Some(value.to_vec()));
+        self.memtable.insert(
+            (cf.as_bytes().to_vec(), key.to_vec(), Reverse(seq)),
+            Some(value.to_vec()),
+        );
 
         if self.memtable_bytes >= self.config.write_buffer_size_bytes {
             let _ = self.flush()?;
@@ -215,12 +220,10 @@ impl LsmStateStore {
         // Keep only the highest sequence entry per key.
         let mut merged: BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)> = BTreeMap::new();
 
-        let mut apply = |key: Vec<u8>, seq: u64, value: Option<Vec<u8>>| {
-            match merged.get(&key) {
-                Some((existing_seq, _)) if seq <= *existing_seq => {}
-                _ => {
-                    merged.insert(key, (seq, value));
-                }
+        let mut apply = |key: Vec<u8>, seq: u64, value: Option<Vec<u8>>| match merged.get(&key) {
+            Some((existing_seq, _)) if seq <= *existing_seq => {}
+            _ => {
+                merged.insert(key, (seq, value));
             }
         };
 
@@ -246,7 +249,28 @@ impl LsmStateStore {
             .collect())
     }
 
+    /// Writes `entries` to a new SSTable with the next ID of `manifest`, which does not list it
+    /// yet. Leaves no file behind on failure.
+    fn write_sst(
+        &self,
+        manifest: &mut ManifestState,
+        level: usize,
+        entries: &[InternalEntry],
+    ) -> Result<SstReader> {
+        let sst_id = manifest.next_sst_id;
+        manifest.next_sst_id += 1;
+        let path = self.dir.join(sst_file_name(sst_id));
+        let builder = SstBuilder::new(self.config.block_size_bytes, self.config.bloom_bits_per_key);
+        builder
+            .build(sst_id, level as u32, &path, entries)
+            .and_then(|meta| SstReader::open(meta, path.clone()))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            })
+    }
+
     /// Flushes the active MemTable to an immutable L0 SSTable and rotates the WAL.
+    /// An error before that is done leaves the store as it was.
     pub fn flush(&mut self) -> Result<Option<SstMeta>> {
         if self.memtable.is_empty() {
             return Ok(None);
@@ -263,29 +287,29 @@ impl LsmStateStore {
             })
             .collect();
 
-        let sst_id = self.manifest.next_sst_id;
-        self.manifest.next_sst_id += 1;
-        let file_name = sst_file_name(sst_id);
-        let sst_path = self.dir.join(&file_name);
+        // Rotate WAL: old WAL is now durable in the new L0 SSTable. The new one is opened before
+        // the manifest names it: from then on, records in the old one are not recovered.
+        let old_wal = self.dir.join(wal_file_name(self.manifest.wal_id));
+        let mut manifest = self.manifest.clone();
+        manifest.wal_id += 1;
+        let new_wal_path = self.dir.join(wal_file_name(manifest.wal_id));
+        let new_wal = WalWriter::open(&new_wal_path, self.config.sync_wal)?;
 
-        let builder = SstBuilder::new(self.config.block_size_bytes, self.config.bloom_bits_per_key);
-        let meta = builder.build(sst_id, 0, &sst_path, &entries)?;
-        let reader = SstReader::open(meta.clone(), sst_path)?;
+        let reader = self.write_sst(&mut manifest, 0, &entries)?;
+        let meta = reader.meta.clone();
+        manifest.ensure_level(0);
+        manifest.levels[0].push(meta.clone());
+        if let Err(err) = manifest.persist(&self.dir) {
+            let _ = fs::remove_file(&reader.path);
+            return Err(err);
+        }
 
-        self.manifest.ensure_level(0);
+        self.manifest = manifest;
         if self.readers.is_empty() {
             self.readers.push(Vec::new());
         }
-        self.manifest.levels[0].push(meta.clone());
         self.readers[0].push(reader);
-
-        // Rotate WAL: old WAL is now durable in the new L0 SSTable.
-        let old_wal = self.dir.join(wal_file_name(self.manifest.wal_id));
-        self.manifest.wal_id += 1;
-        let new_wal_path = self.dir.join(wal_file_name(self.manifest.wal_id));
-        self.manifest.persist(&self.dir)?;
-
-        self.wal = WalWriter::open(&new_wal_path, self.config.sync_wal)?;
+        self.wal = new_wal;
         self.memtable.clear();
         self.memtable_bytes = 0;
 
@@ -328,15 +352,12 @@ impl LsmStateStore {
         Ok(total_stats)
     }
 
+    /// Merges `src_level` into the next one. An error leaves the store as it was.
     fn compact_level(&mut self, src_level: usize) -> Result<CompactionStats> {
         let dst_level = src_level + 1;
-        let is_bottom_level = self
-            .readers
-            .iter()
-            .skip(dst_level + 1)
-            .all(Vec::is_empty);
+        let is_bottom_level = self.readers.iter().skip(dst_level + 1).all(Vec::is_empty);
 
-        let src_readers: Vec<SstReader> = std::mem::take(&mut self.readers[src_level]);
+        let src_readers = &self.readers[src_level];
         if src_readers.is_empty() {
             return Ok(CompactionStats::default());
         }
@@ -344,7 +365,7 @@ impl LsmStateStore {
         // Compute overall key bounds of source level SSTs.
         let mut min_bound: Option<(Vec<u8>, Vec<u8>)> = None;
         let mut max_bound: Option<(Vec<u8>, Vec<u8>)> = None;
-        for r in &src_readers {
+        for r in src_readers {
             if let Some(k) = r.min_key() {
                 min_bound = Some(match min_bound {
                     Some(cur) if cur <= *k => cur,
@@ -362,7 +383,7 @@ impl LsmStateStore {
         // Select overlapping SSTs in dst_level.
         let mut overlapping_dst = Vec::new();
         let mut kept_dst = Vec::new();
-        for r in std::mem::take(&mut self.readers[dst_level]) {
+        for r in &self.readers[dst_level] {
             let overlaps = match (&min_bound, &max_bound) {
                 (Some(mn), Some(mx)) => r.overlaps_range(mn, mx),
                 _ => false,
@@ -370,7 +391,7 @@ impl LsmStateStore {
             if overlaps {
                 overlapping_dst.push(r);
             } else {
-                kept_dst.push(r);
+                kept_dst.push(r.clone());
             }
         }
 
@@ -378,9 +399,9 @@ impl LsmStateStore {
         let mut obsolete_paths: Vec<PathBuf> = Vec::with_capacity(input_ssts);
         let mut all_entries = Vec::new();
 
-        for r in src_readers.into_iter().chain(overlapping_dst) {
+        for r in src_readers.iter().chain(overlapping_dst) {
             all_entries.extend(r.iter_all()?);
-            obsolete_paths.push(r.path);
+            obsolete_paths.push(r.path.clone());
         }
         let entries_in = all_entries.len();
 
@@ -407,30 +428,30 @@ impl LsmStateStore {
         }
 
         let entries_out = merged.len();
-        let mut output_readers = Vec::new();
+        let mut manifest = self.manifest.clone();
+        let mut output_path = None;
 
         if !merged.is_empty() {
-            let sst_id = self.manifest.next_sst_id;
-            self.manifest.next_sst_id += 1;
-            let file_name = sst_file_name(sst_id);
-            let sst_path = self.dir.join(&file_name);
-            let builder =
-                SstBuilder::new(self.config.block_size_bytes, self.config.bloom_bits_per_key);
-            let meta = builder.build(sst_id, dst_level as u32, &sst_path, &merged)?;
-            output_readers.push(SstReader::open(meta, sst_path)?);
+            let output = self.write_sst(&mut manifest, dst_level, &merged)?;
+            output_path = Some(output.path.clone());
+            kept_dst.push(output);
         }
 
-        let output_ssts = output_readers.len();
-        kept_dst.extend(output_readers);
+        let output_ssts = usize::from(output_path.is_some());
         kept_dst.sort_by(|a, b| a.min_key().cmp(&b.min_key()));
 
+        manifest.levels[src_level].clear();
+        manifest.levels[dst_level] = kept_dst.iter().map(|r| r.meta.clone()).collect();
+        if let Err(err) = manifest.persist(&self.dir) {
+            if let Some(path) = output_path {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+
+        self.manifest = manifest;
+        self.readers[src_level].clear();
         self.readers[dst_level] = kept_dst;
-        self.manifest.levels[src_level].clear();
-        self.manifest.levels[dst_level] = self.readers[dst_level]
-            .iter()
-            .map(|r| r.meta.clone())
-            .collect();
-        self.manifest.persist(&self.dir)?;
 
         for path in obsolete_paths {
             let _ = fs::remove_file(path);
@@ -467,8 +488,12 @@ impl LsmStateStore {
                 let src = self.dir.join(&sst.file_name);
                 let dst = shared_sst_dir.join(&sst.file_name);
                 if !dst.exists() {
-                    if fs::hard_link(&src, &dst).is_err() {
-                        fs::copy(&src, &dst)?;
+                    if fs::hard_link(&src, &dst).is_err()
+                        && let Err(err) = copy_and_sync(&src, &dst)
+                    {
+                        // A partial copy must not pass for an uploaded file later.
+                        let _ = fs::remove_file(&dst);
+                        return Err(err);
                     }
                     newly_uploaded_ssts.push(sst.file_name.clone());
                 }
@@ -488,6 +513,9 @@ impl LsmStateStore {
         let manifest_path = checkpoint_dir.join("state_manifest.json");
         let json = serde_json::to_vec_pretty(&handle)?;
         write_and_sync(&manifest_path, &json)?;
+        for dir in [shared_sst_dir, checkpoint_dir] {
+            sync_dir(dir)?;
+        }
 
         Ok(handle)
     }
@@ -508,11 +536,7 @@ impl LsmStateStore {
         }
         fs::create_dir_all(target_dir)?;
 
-        let needed: HashSet<&str> = handle
-            .shared_sst_files
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let needed: HashSet<&str> = handle.shared_sst_files.iter().map(String::as_str).collect();
 
         for file_name in needed {
             let src = shared_sst_dir.join(file_name);
@@ -534,8 +558,16 @@ impl LsmStateStore {
     }
 }
 
+/// Names an SSTable uniquely across restores and restarts. IDs repeat after going back
+/// to an older checkpoint, while the shared checkpoint pool keeps the earlier files.
 fn sst_file_name(id: u64) -> String {
-    format!("sst-{id:06}.sst")
+    let nonce = RandomState::new().hash_one((id, SystemTime::now()));
+    format!("sst-{id:06}-{nonce:016x}.sst")
+}
+
+fn copy_and_sync(src: &Path, dst: &Path) -> Result<()> {
+    fs::copy(src, dst)?;
+    sync_file(dst)
 }
 
 fn wal_file_name(id: u64) -> String {

@@ -1,8 +1,11 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use cascade_core::{CdcOp, OrderedF64, Scalar};
+
+use crate::state::{scalar_counts, sum};
 
 /// Half-open event-time window `[start_ms, end_ms)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -111,6 +114,7 @@ pub enum LateEmissionMode {
     /// Emit only the updated `+U` window result.
     Accumulating,
     /// Emit `-U` retracting the previously emitted result, followed by `+U` with the new result.
+    /// Sessions that merge into a longer one are retracted with `-D`.
     AccumulatingAndRetracting,
 }
 
@@ -205,40 +209,118 @@ impl AggSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetractableAccumulator {
     Count(i64),
+    #[serde(with = "sum")]
     Sum {
+        /// Sum of the values that are not integers.
         sum_bits: OrderedF64,
+        /// Exact sum of integers.
+        int_sum: i128,
         count: i64,
     },
+    #[serde(with = "sum")]
     Avg {
+        /// Sum of the values that are not integers.
         sum_bits: OrderedF64,
+        /// Exact sum of integers.
+        int_sum: i128,
         count: i64,
     },
-    Min(#[serde(with = "scalar_map_serde")] BTreeMap<Scalar, u64>),
-    Max(#[serde(with = "scalar_map_serde")] BTreeMap<Scalar, u64>),
-    CountDistinct(#[serde(with = "scalar_map_serde")] BTreeMap<Scalar, u64>),
+    Min(#[serde(with = "scalar_counts")] BTreeMap<Scalar, u64>),
+    Max(#[serde(with = "scalar_counts")] BTreeMap<Scalar, u64>),
+    CountDistinct(#[serde(with = "scalar_counts")] BTreeMap<Scalar, u64>),
 }
 
-mod scalar_map_serde {
-    use std::collections::BTreeMap;
-
-    use cascade_core::Scalar;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S>(map: &BTreeMap<Scalar, u64>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let entries: Vec<(&Scalar, &u64)> = map.iter().collect();
-        entries.serialize(serializer)
+/// The key that stands for `value` in `counts`. A plain number and a timestamp in milliseconds
+/// are the same value, since earlier versions stored such timestamps as numbers. Once there is a
+/// timestamp among them, all are timestamps, so that they sort by time.
+fn count_key(counts: &mut BTreeMap<Scalar, u64>, value: &Scalar) -> Scalar {
+    let ints = Scalar::Int64(i64::MIN)..=Scalar::Int64(i64::MAX);
+    match value {
+        Scalar::TimestampMs(_) => {
+            let numbers: Vec<Scalar> = counts.range(ints).map(|(k, _)| k.clone()).collect();
+            for number in numbers {
+                if let (Some(n), Some(ms)) = (counts.remove(&number), number.as_i64()) {
+                    *counts.entry(Scalar::TimestampMs(ms)).or_insert(0) += n;
+                }
+            }
+            value.clone()
+        }
+        Scalar::Int64(ms) => {
+            let mut times =
+                counts.range(Scalar::TimestampMs(i64::MIN)..=Scalar::TimestampMs(i64::MAX));
+            if times.next().is_some() {
+                Scalar::TimestampMs(*ms)
+            } else {
+                value.clone()
+            }
+        }
+        _ => value.clone(),
     }
+}
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<Scalar, u64>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let entries: Vec<(Scalar, u64)> = Vec::deserialize(deserializer)?;
-        Ok(entries.into_iter().collect())
+/// The lowest value of each type, except for the first type. `Scalar` sorts by type before value,
+/// so these are where the values of one type end and those of the next begin.
+fn type_starts() -> [Scalar; 5] {
+    [
+        Scalar::Int64(i64::MIN),
+        Scalar::Float64(OrderedF64(f64::NEG_INFINITY)),
+        Scalar::Utf8(String::new()),
+        Scalar::TimestampMs(i64::MIN),
+        Scalar::TimestampUs(i64::MIN),
+    ]
+}
+
+/// The smallest value. It is the first one of some type.
+fn min_value(counts: &BTreeMap<Scalar, u64>) -> Option<&Scalar> {
+    let starts = type_starts();
+    let later = starts
+        .iter()
+        .filter_map(|start| counts.range(start..).next());
+    let firsts = counts.iter().next().into_iter().chain(later);
+    firsts.map(|(v, _)| v).min_by(|a, b| compare_values(a, b))
+}
+
+/// The largest value. It is the last one of some type.
+fn max_value(counts: &BTreeMap<Scalar, u64>) -> Option<&Scalar> {
+    let starts = type_starts();
+    let earlier = starts
+        .iter()
+        .filter_map(|start| counts.range(..start).next_back());
+    let lasts = earlier.chain(counts.iter().next_back());
+    lasts.map(|(v, _)| v).max_by(|a, b| compare_values(a, b))
+}
+
+/// Compares numbers of all types, timestamps included, by their exact value. NaN is the largest
+/// number. Booleans come before numbers, and texts after them.
+fn compare_values(a: &Scalar, b: &Scalar) -> Ordering {
+    match (number_parts(a), number_parts(b)) {
+        (Some((a, a_rest)), Some((b, b_rest))) => a.cmp(&b).then(a_rest.total_cmp(&b_rest)),
+        (Some(_), None) if matches!(b, Scalar::Utf8(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => compare_values(b, a).reverse(),
+        (None, None) => a.cmp(b),
     }
+}
+
+/// A number as an integer and a fraction from 0 to 1, since `f64` cannot hold every `i64`.
+fn number_parts(value: &Scalar) -> Option<(i128, f64)> {
+    match value {
+        Scalar::Int64(v) | Scalar::TimestampMs(v) => Some((i128::from(*v), 0.0)),
+        Scalar::TimestampUs(v) => {
+            let ms = i128::from(v.div_euclid(1000));
+            Some((ms, v.rem_euclid(1000) as f64 / 1000.0))
+        }
+        Scalar::Float64(v) if v.0.is_nan() => Some((i128::MAX, 1.0)),
+        // Beyond `i128`, this gives its limits.
+        Scalar::Float64(v) if v.0.abs() >= 1e18 => Some((v.0 as i128, 0.0)),
+        Scalar::Float64(v) => Some((v.0.floor() as i128, v.0 - v.0.floor())),
+        _ => None,
+    }
+}
+
+/// The total of integers, which are summed exactly, and of floats.
+pub(crate) fn total(int_sum: i128, float_sum: OrderedF64) -> f64 {
+    int_sum as f64 + float_sum.0
 }
 
 impl RetractableAccumulator {
@@ -247,10 +329,12 @@ impl RetractableAccumulator {
             StreamAggFunc::Count => Self::Count(0),
             StreamAggFunc::Sum => Self::Sum {
                 sum_bits: OrderedF64(0.0),
+                int_sum: 0,
                 count: 0,
             },
             StreamAggFunc::Avg => Self::Avg {
                 sum_bits: OrderedF64(0.0),
+                int_sum: 0,
                 count: 0,
             },
             StreamAggFunc::Min => Self::Min(BTreeMap::new()),
@@ -265,8 +349,20 @@ impl RetractableAccumulator {
             Self::Count(c) => {
                 *c += sign;
             }
-            Self::Sum { sum_bits, count } | Self::Avg { sum_bits, count } => {
-                if let Some(v) = value.and_then(Scalar::as_f64) {
+            Self::Sum {
+                sum_bits,
+                int_sum,
+                count,
+            }
+            | Self::Avg {
+                sum_bits,
+                int_sum,
+                count,
+            } => {
+                if let Some(Scalar::Int64(v) | Scalar::TimestampMs(v)) = value {
+                    *int_sum += i128::from(sign) * i128::from(*v);
+                    *count += sign;
+                } else if let Some(v) = value.and_then(Scalar::as_f64) {
                     let next = sum_bits.0 + (sign as f64) * v;
                     *sum_bits = OrderedF64(next);
                     *count += sign;
@@ -276,15 +372,16 @@ impl RetractableAccumulator {
                 if let Some(val) = value
                     && !val.is_null()
                 {
+                    let key = count_key(counts, val);
                     if op.is_retraction() {
-                        if let Some(entry) = counts.get_mut(val) {
+                        if let Some(entry) = counts.get_mut(&key) {
                             *entry = entry.saturating_sub(1);
                             if *entry == 0 {
-                                counts.remove(val);
+                                counts.remove(&key);
                             }
                         }
                     } else {
-                        *counts.entry(val.clone()).or_insert(0) += 1;
+                        *counts.entry(key).or_insert(0) += 1;
                     }
                 }
             }
@@ -297,31 +394,37 @@ impl RetractableAccumulator {
             (
                 Self::Sum {
                     sum_bits: sa,
+                    int_sum: ia,
                     count: ca,
                 },
                 Self::Sum {
                     sum_bits: sb,
+                    int_sum: ib,
                     count: cb,
                 },
             )
             | (
                 Self::Avg {
                     sum_bits: sa,
+                    int_sum: ia,
                     count: ca,
                 },
                 Self::Avg {
                     sum_bits: sb,
+                    int_sum: ib,
                     count: cb,
                 },
             ) => {
                 *sa = OrderedF64(sa.0 + sb.0);
+                *ia += *ib;
                 *ca += *cb;
             }
             (Self::Min(a), Self::Min(b))
             | (Self::Max(a), Self::Max(b))
             | (Self::CountDistinct(a), Self::CountDistinct(b)) => {
                 for (k, &v) in b {
-                    *a.entry(k.clone()).or_insert(0) += v;
+                    let key = count_key(a, k);
+                    *a.entry(key).or_insert(0) += v;
                 }
             }
             _ => {}
@@ -331,22 +434,30 @@ impl RetractableAccumulator {
     pub fn finalize(&self) -> Scalar {
         match self {
             Self::Count(c) => Scalar::Int64((*c).max(0)),
-            Self::Sum { sum_bits, count } => {
+            Self::Sum {
+                sum_bits,
+                int_sum,
+                count,
+            } => {
                 if *count <= 0 {
                     Scalar::Null
                 } else {
-                    Scalar::Float64(*sum_bits)
+                    Scalar::Float64(OrderedF64(total(*int_sum, *sum_bits)))
                 }
             }
-            Self::Avg { sum_bits, count } => {
+            Self::Avg {
+                sum_bits,
+                int_sum,
+                count,
+            } => {
                 if *count <= 0 {
                     Scalar::Null
                 } else {
-                    Scalar::Float64(OrderedF64(sum_bits.0 / (*count as f64)))
+                    Scalar::Float64(OrderedF64(total(*int_sum, *sum_bits) / (*count as f64)))
                 }
             }
-            Self::Min(map) => map.keys().next().cloned().unwrap_or(Scalar::Null),
-            Self::Max(map) => map.keys().next_back().cloned().unwrap_or(Scalar::Null),
+            Self::Min(map) => min_value(map).cloned().unwrap_or(Scalar::Null),
+            Self::Max(map) => max_value(map).cloned().unwrap_or(Scalar::Null),
             Self::CountDistinct(map) => Scalar::Int64(map.len() as i64),
         }
     }

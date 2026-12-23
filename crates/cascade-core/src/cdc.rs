@@ -3,7 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CascadeError, Result};
-use crate::types::Row;
+use crate::types::{Row, Scalar};
 
 /// CDC changelog operation kind following Flink's retraction semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,7 +56,8 @@ pub struct CdcSourceMeta {
 ///
 /// Operations:
 /// - `"c"` / `"r"`: create / snapshot read -> `[Insert]`
-/// - `"u"`: update -> `[UpdateBefore, UpdateAfter]` if `before` is present, else `[UpdateAfter]`
+/// - `"u"`: update -> `[UpdateBefore, UpdateAfter]` if `before` is present, else `[UpdateAfter]`,
+///   which needs `CdcNormalizerOperator` to retract the previous row before aggregation
 /// - `"d"`: delete -> `[Delete]`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdcEnvelope {
@@ -104,6 +105,35 @@ impl StreamRecord {
 impl CdcEnvelope {
     /// Expands a Debezium CDC envelope into one or two changelog `StreamRecord`s.
     pub fn into_stream_records(self, key_field: &str, base_seq: u64) -> Result<Vec<StreamRecord>> {
+        self.into_stream_records_with_pk(key_field, None, base_seq)
+    }
+
+    /// Like `into_stream_records`, but also accepts `before` images that hold only the field
+    /// `primary_key`. Their records get the primary key as a provisional key and must go
+    /// through a `CdcNormalizerOperator`, which looks up the full row.
+    pub fn into_stream_records_with_pk(
+        self,
+        key_field: &str,
+        primary_key: Option<&str>,
+        base_seq: u64,
+    ) -> Result<Vec<StreamRecord>> {
+        let extract_before_key =
+            |row: &Row| -> Result<String> {
+                if let Some(pk) = primary_key
+                    && row.holds_only_key(pk)
+                    && let Some(value) = row.get(pk)
+                {
+                    return Ok(value.to_key_string());
+                }
+                row.get(key_field).map(Scalar::to_key_string).ok_or_else(|| {
+                CascadeError::Stream(format!(
+                    "'before' image of CDC op '{}' is missing key field '{key_field}'; if it \
+                     holds only the primary key, the previous row must be looked up by primary \
+                     key (--primary-key)",
+                    self.op
+                ))
+            })
+            };
         let extract_key = |row: &Row| -> Result<String> {
             row.get(key_field)
                 .map(|s| s.to_key_string())
@@ -133,7 +163,7 @@ impl CdcEnvelope {
                 let after_key = extract_key(&after)?;
                 let mut out = Vec::with_capacity(2);
                 if let Some(before) = self.before {
-                    let before_key = extract_key(&before)?;
+                    let before_key = extract_before_key(&before)?;
                     out.push(StreamRecord::new(
                         before_key,
                         self.ts_ms,
@@ -163,7 +193,7 @@ impl CdcEnvelope {
                 let before = self.before.ok_or_else(|| {
                     CascadeError::Stream("CDC op 'd' missing 'before' payload".to_string())
                 })?;
-                let key = extract_key(&before)?;
+                let key = extract_before_key(&before)?;
                 Ok(vec![StreamRecord::new(
                     key,
                     self.ts_ms,
@@ -172,7 +202,9 @@ impl CdcEnvelope {
                     base_seq,
                 )])
             }
-            other => Err(CascadeError::Stream(format!("unsupported CDC op '{other}'"))),
+            other => Err(CascadeError::Stream(format!(
+                "unsupported CDC op '{other}'"
+            ))),
         }
     }
 }

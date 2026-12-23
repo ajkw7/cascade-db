@@ -1,17 +1,21 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
-use cascade_core::{CascadeError, Result, extract_scalar};
+use cascade_core::{CascadeError, Result, Scalar, extract_scalar};
 
+use crate::bind::{Binder, BoundTable};
 use crate::catalog::{Catalog, TableSource};
 use crate::expr::Expr;
 use crate::physical::{
-    DEFAULT_VECTOR_SIZE, FilterExec, HashAggregateExec, HashJoinExec, LimitExec, MemoryScanExec,
-    ParquetScanExec, PhysicalAggExpr, PhysicalPlan, PlanMetricsNode, ProjectionExec, SortExec,
-    SortKey,
+    DEFAULT_VECTOR_SIZE, DerivedTableExec, DistinctExec, FilterExec, HashAggregateExec,
+    HashJoinExec, LimitExec, MemoryScanExec, OffsetExec, ParquetScanExec, PhysicalAggExpr,
+    PhysicalPlan, PlanMetricsNode, ProjectionExec, SortExec, SortKey,
 };
-use crate::sql::{SelectQuery, SqlStatement, parse_sql};
+use crate::sql::{SelectQuery, SqlStatement, TableRef, parse_sql};
+use crate::subquery::SubqueryResult;
 
 /// Output returned by `QueryEngine::execute_sql`.
 #[derive(Clone, Debug)]
@@ -31,6 +35,32 @@ impl QueryOutput {
             return Ok(text.clone());
         }
         format_record_batches(&self.batches)
+    }
+}
+
+/// The subqueries inside the expressions of a statement.
+struct Subqueries {
+    /// Whether to run them, rather than only plan them for `EXPLAIN`.
+    run: bool,
+    /// Those planned so far, to do each only once.
+    done: Vec<PlannedSubquery>,
+    nodes: Vec<PlanMetricsNode>,
+}
+
+struct PlannedSubquery {
+    query: SelectQuery,
+    columns: usize,
+    /// `None` if it was not run.
+    result: Option<SubqueryResult>,
+}
+
+impl Subqueries {
+    fn new(run: bool) -> Self {
+        Self {
+            run,
+            done: Vec::new(),
+            nodes: Vec::new(),
+        }
     }
 }
 
@@ -56,8 +86,10 @@ impl QueryEngine {
     pub fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
         match parse_sql(sql)? {
             SqlStatement::Select(query) => {
-                let plan = self.build_plan(&query)?;
-                let res = plan.execute()?;
+                let mut subqueries = Subqueries::new(true);
+                let (plan, _) = self.build_plan(&query, None, &mut subqueries)?;
+                let mut res = plan.execute()?;
+                res.plan_node.children.extend(subqueries.nodes);
                 Ok(QueryOutput {
                     batches: res.batches,
                     plan_tree: res.plan_node,
@@ -65,9 +97,11 @@ impl QueryEngine {
                 })
             }
             SqlStatement::Explain { analyze, query } => {
-                let plan = self.build_plan(&query)?;
+                let mut subqueries = Subqueries::new(analyze);
+                let (plan, _) = self.build_plan(&query, None, &mut subqueries)?;
                 if analyze {
-                    let res = plan.execute()?;
+                    let mut res = plan.execute()?;
+                    res.plan_node.children.extend(subqueries.nodes);
                     let explain_text = res.plan_node.format_tree(true);
                     Ok(QueryOutput {
                         batches: res.batches,
@@ -75,7 +109,8 @@ impl QueryEngine {
                         explain_text: Some(explain_text),
                     })
                 } else {
-                    let tree = plan.explain();
+                    let mut tree = plan.explain();
+                    tree.children.extend(subqueries.nodes);
                     let explain_text = tree.format_tree(false);
                     Ok(QueryOutput {
                         batches: Vec::new(),
@@ -87,7 +122,39 @@ impl QueryEngine {
         }
     }
 
-    fn build_plan(&self, query: &SelectQuery) -> Result<Box<dyn PhysicalPlan>> {
+    /// Plans `query`, which is inside the query of `outer` if there is one. Also returns the
+    /// names that its columns have in a query around it.
+    fn build_plan(
+        &self,
+        query: &SelectQuery,
+        outer: Option<&Binder>,
+        subqueries: &mut Subqueries,
+    ) -> Result<(Box<dyn PhysicalPlan>, Vec<String>)> {
+        let mut tables = Vec::new();
+        // The plans of the tables that are subqueries.
+        let mut derived = Vec::new();
+        for table in std::iter::once(&query.from).chain(query.joins().map(|j| &j.table)) {
+            match &table.subquery {
+                Some(subquery) => {
+                    let (plan, names) = self.build_plan(subquery, outer, subqueries)?;
+                    tables.push((table, derived_schema(&table.name, plan.as_ref(), names)?));
+                    derived.push(Some(plan));
+                }
+                None => {
+                    tables.push((table, self.table(&table.name)?.schema()));
+                    derived.push(None);
+                }
+            }
+        }
+        let mut derived = derived.into_iter().flatten();
+        let binder = Binder::new(tables, outer)?;
+        let original = query;
+        // Subqueries are replaced last, so that they still look the same everywhere when the
+        // columns are matched up.
+        let query = &binder
+            .bind_query(query)?
+            .try_map_exprs(&mut |e| self.replace_subqueries(e, &binder, subqueries))?;
+
         // 1. Collect all referenced column names for projection pushdown.
         let mut needed_cols = BTreeSet::new();
         let mut has_wildcard = false;
@@ -107,40 +174,42 @@ impl QueryEngine {
         if let Some(having) = &query.having {
             having.referenced_columns(&mut needed_cols);
         }
-        for o in &query.order_by {
-            o.expr.referenced_columns(&mut needed_cols);
+        if has_wildcard {
+            for o in &query.order_by {
+                o.expr.referenced_columns(&mut needed_cols);
+            }
         }
-        if let Some(join) = &query.join {
+        for join in query.joins() {
             join.left_on.referenced_columns(&mut needed_cols);
             join.right_on.referenced_columns(&mut needed_cols);
         }
 
         // 2. Extract conjunctive WHERE predicates for Parquet zone-map pruning.
         let mut pruning_preds = Vec::new();
-        if let Some(filter) = &query.filter {
+        if let Some(filter) = &query.filter
+            && query.join.is_none()
+        {
             filter.split_conjunction(&mut pruning_preds);
         }
 
         // 3. Build base scan(s) with projection pushdown.
         let mut plan = self.build_scan(
-            &query.from.name,
-            query.from.alias.as_deref(),
+            &query.from,
+            &binder.tables[0],
+            &mut derived,
             &needed_cols,
             has_wildcard,
-            if query.join.is_none() {
-                pruning_preds.clone()
-            } else {
-                Vec::new()
-            },
+            &pruning_preds,
         )?;
 
-        if let Some(join) = &query.join {
+        for (join, table) in query.joins().zip(&binder.tables[1..]) {
             let right_scan = self.build_scan(
-                &join.table.name,
-                join.table.alias.as_deref(),
+                &join.table,
+                table,
+                &mut derived,
                 &needed_cols,
                 has_wildcard,
-                Vec::new(),
+                &[],
             )?;
             plan = Box::new(HashJoinExec {
                 left: plan,
@@ -168,9 +237,22 @@ impl QueryEngine {
         if let Some(having) = &query.having {
             collect_aggs(having, &mut agg_exprs, &mut seen_aggs);
         }
-        for o in &query.order_by {
-            collect_aggs(&o.expr, &mut agg_exprs, &mut seen_aggs);
+        if has_wildcard {
+            for o in &query.order_by {
+                collect_aggs(&o.expr, &mut agg_exprs, &mut seen_aggs);
+            }
         }
+
+        // The aggregation computes the grouping expressions and names its columns after them.
+        let after_grouping = |expr: &Expr| {
+            expr.try_rewrite(&mut |e| {
+                Ok(match e {
+                    Expr::Aggregate { .. } => Some(e.clone()),
+                    _ if query.group_by.contains(e) => Some(Expr::Column(e.to_string())),
+                    _ => None,
+                })
+            })
+        };
 
         let is_agg = !query.group_by.is_empty() || !agg_exprs.is_empty();
         if is_agg {
@@ -183,7 +265,7 @@ impl QueryEngine {
             if let Some(having) = &query.having {
                 plan = Box::new(FilterExec {
                     input: plan,
-                    predicate: having.clone(),
+                    predicate: after_grouping(having)?,
                 });
             }
         }
@@ -194,17 +276,18 @@ impl QueryEngine {
                 .projection
                 .iter()
                 .map(|item| {
-                    let alias = item
-                        .alias
-                        .clone()
-                        .unwrap_or_else(|| item.expr.to_string());
-                    (item.expr.clone(), alias)
+                    let alias = item.alias.clone().unwrap_or_else(|| item.expr.to_string());
+                    Ok((after_grouping(&item.expr)?, alias))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             plan = Box::new(ProjectionExec {
                 input: plan,
                 exprs: proj_exprs,
             });
+        }
+
+        if query.distinct {
+            plan = Box::new(DistinctExec { input: plan });
         }
 
         // 7. SortExec.
@@ -212,64 +295,130 @@ impl QueryEngine {
             let keys: Vec<SortKey> = query
                 .order_by
                 .iter()
-                .map(|o| {
-                    // Rewrite ORDER BY to reference projected alias if one matches.
-                    let mapped_expr = query
-                        .projection
-                        .iter()
-                        .find(|p| p.expr == o.expr)
-                        .and_then(|p| p.alias.as_ref())
-                        .map(|alias| Expr::Column(alias.clone()))
-                        .unwrap_or_else(|| o.expr.clone());
-                    SortKey {
-                        expr: mapped_expr,
-                        descending: o.descending,
-                    }
+                .map(|o| SortKey {
+                    expr: o.expr.clone(),
+                    descending: o.descending,
                 })
                 .collect();
             plan = Box::new(SortExec { input: plan, keys });
         }
 
-        // 8. LimitExec.
+        // 8. OffsetExec and LimitExec.
+        if let Some(offset) = query.offset {
+            plan = Box::new(OffsetExec {
+                input: plan,
+                offset,
+            });
+        }
         if let Some(limit) = query.limit {
             plan = Box::new(LimitExec { input: plan, limit });
         }
 
-        Ok(plan)
+        let names = binder.output_names(original, &plan.schema());
+        Ok((plan, names))
+    }
+
+    /// Runs the subqueries in `expr`, which belongs to the query of `binder`, and puts their
+    /// results in their place.
+    fn replace_subqueries(
+        &self,
+        expr: &Expr,
+        binder: &Binder,
+        subqueries: &mut Subqueries,
+    ) -> Result<Expr> {
+        expr.try_rewrite(&mut |e| {
+            Ok(Some(match e {
+                Expr::Exists(query) => match self.run_subquery(query, false, binder, subqueries)? {
+                    Some(result) => Expr::Literal(Scalar::Bool(result.exists())),
+                    None => e.clone(),
+                },
+                Expr::ScalarSubquery(query) => {
+                    match self.run_subquery(query, true, binder, subqueries)? {
+                        Some(result) => result.scalar(query)?,
+                        None => e.clone(),
+                    }
+                }
+                Expr::InSubquery { expr, query, .. } => Expr::InSubquery {
+                    expr: Box::new(self.replace_subqueries(expr, binder, subqueries)?),
+                    query: query.clone(),
+                    values: self
+                        .run_subquery(query, true, binder, subqueries)?
+                        .map(|result| Arc::new(result.values())),
+                },
+                _ => return Ok(None),
+            }))
+        })
+    }
+
+    /// Returns nothing if subqueries are not to be run.
+    fn run_subquery(
+        &self,
+        query: &SelectQuery,
+        single_column: bool,
+        outer: &Binder,
+        subqueries: &mut Subqueries,
+    ) -> Result<Option<SubqueryResult>> {
+        let known = subqueries.done.iter().position(|s| s.query == *query);
+        let known = match known {
+            Some(idx) => idx,
+            None => {
+                let (plan, _) = self.build_plan(query, Some(outer), subqueries)?;
+                let schema = plan.schema();
+                let (result, node) = if subqueries.run {
+                    let res = plan.execute()?;
+                    let result = SubqueryResult::new(&schema, &res.batches)?;
+                    (Some(result), res.plan_node)
+                } else {
+                    (None, plan.explain())
+                };
+                subqueries.nodes.push(PlanMetricsNode {
+                    operator: "SubqueryExec".to_string(),
+                    detail: query.to_string(),
+                    metrics: node.metrics.clone(),
+                    children: vec![node],
+                });
+                subqueries.done.push(PlannedSubquery {
+                    query: query.clone(),
+                    columns: schema.fields().len(),
+                    result,
+                });
+                subqueries.done.len() - 1
+            }
+        };
+        let PlannedSubquery {
+            columns, result, ..
+        } = &subqueries.done[known];
+        if single_column && *columns != 1 {
+            return Err(CascadeError::QueryExec(format!(
+                "subquery must return one column, not {columns}: ({query})"
+            )));
+        }
+        Ok(result.clone())
+    }
+
+    fn table(&self, name: &str) -> Result<&TableSource> {
+        self.catalog
+            .get(name)
+            .ok_or_else(|| CascadeError::QueryExec(format!("table '{name}' not found in catalog")))
     }
 
     fn build_scan(
         &self,
-        table_name: &str,
-        alias: Option<&str>,
+        table_ref: &TableRef,
+        table: &BoundTable,
+        derived: &mut dyn Iterator<Item = Box<dyn PhysicalPlan>>,
         needed_cols: &BTreeSet<String>,
         has_wildcard: bool,
-        pruning_predicates: Vec<Expr>,
+        pruning_predicates: &[Expr],
     ) -> Result<Box<dyn PhysicalPlan>> {
-        let source = self.catalog.get(table_name).ok_or_else(|| {
-            CascadeError::QueryExec(format!("table '{table_name}' not found in catalog"))
-        })?;
-        let full_schema = source.schema();
+        let table_name = &table_ref.name;
+        let full_schema = table.schema();
         let projection = if has_wildcard {
             (0..full_schema.fields().len()).collect()
         } else {
             let mut idxs = Vec::new();
             for (i, field) in full_schema.fields().iter().enumerate() {
-                let matched = needed_cols.iter().any(|c| {
-                    let short = c.rsplit('.').next().unwrap_or(c);
-                    if let Some((prefix, _)) = c.split_once('.') {
-                        let table_match = alias
-                            .map(|a| a.eq_ignore_ascii_case(prefix))
-                            .unwrap_or(false)
-                            || table_name.eq_ignore_ascii_case(prefix);
-                        if !table_match {
-                            return false;
-                        }
-                    }
-                    field.name().eq_ignore_ascii_case(c)
-                        || field.name().eq_ignore_ascii_case(short)
-                });
-                if matched {
+                if needed_cols.contains(&table.column_name(field.name())) {
                     idxs.push(i);
                 }
             }
@@ -280,25 +429,63 @@ impl QueryEngine {
             idxs
         };
 
-        match source {
+        if table_ref.subquery.is_some() {
+            let input = derived.next().ok_or_else(|| {
+                CascadeError::QueryExec(format!("subquery '{table_name}' was not planned"))
+            })?;
+            let fields = projection.iter().map(|&i| {
+                let field = full_schema.field(i);
+                field.clone().with_name(table.column_name(field.name()))
+            });
+            return Ok(Box::new(DerivedTableExec {
+                input,
+                name: table_name.clone(),
+                schema: Arc::new(Schema::new(fields.collect::<Vec<_>>())),
+                projection,
+            }));
+        }
+
+        let alias = table.qualifier.clone();
+
+        match self.table(table_name)? {
             TableSource::ParquetFiles { paths, schema } => Ok(Box::new(ParquetScanExec {
                 table_name: table_name.to_string(),
                 paths: paths.clone(),
                 full_schema: schema.clone(),
                 projection,
-                pruning_predicates,
+                pruning_predicates: pruning_predicates
+                    .iter()
+                    .map(|p| p.try_rewrite(&mut |e| Ok(table.unqualified(e))))
+                    .collect::<Result<_>>()?,
                 batch_size: self.batch_size,
-                alias: alias.map(ToString::to_string),
+                alias,
             })),
             TableSource::InMemory { batches, schema } => Ok(Box::new(MemoryScanExec {
                 table_name: table_name.to_string(),
                 batches: batches.clone(),
                 full_schema: schema.clone(),
                 projection,
-                alias: alias.map(ToString::to_string),
+                alias,
             })),
         }
     }
+}
+
+/// The columns that the subquery `table` in `FROM` offers to the query around it.
+fn derived_schema(table: &str, plan: &dyn PhysicalPlan, names: Vec<String>) -> Result<SchemaRef> {
+    let mut seen = BTreeSet::new();
+    if let Some(name) = names.iter().find(|name| !seen.insert(*name)) {
+        return Err(CascadeError::QueryExec(format!(
+            "subquery '{table}' has several columns named '{name}'; give them aliases"
+        )));
+    }
+    let schema = plan.schema();
+    let fields = names.into_iter().zip(schema.fields());
+    Ok(Arc::new(Schema::new(
+        fields
+            .map(|(name, f)| Field::new(name, f.data_type().clone(), true))
+            .collect::<Vec<_>>(),
+    )))
 }
 
 /// Formats Arrow `RecordBatch`es as a clean ASCII table (zero extra dependencies).
@@ -353,35 +540,24 @@ pub fn format_record_batches(batches: &[RecordBatch]) -> Result<String> {
 }
 
 fn collect_aggs(expr: &Expr, out: &mut Vec<PhysicalAggExpr>, seen: &mut BTreeSet<String>) {
-    match expr {
-        Expr::Aggregate { func, arg } => {
-            let name = expr.to_string();
-            if seen.insert(name.clone()) {
-                out.push(PhysicalAggExpr {
-                    func: *func,
-                    arg: arg.as_deref().cloned(),
-                    output_name: name,
-                });
-            }
+    if let Expr::Aggregate {
+        func,
+        distinct,
+        arg,
+    } = expr
+    {
+        let name = expr.to_string();
+        if seen.insert(name.clone()) {
+            out.push(PhysicalAggExpr {
+                func: *func,
+                distinct: *distinct,
+                arg: arg.as_deref().cloned(),
+                output_name: name,
+            });
         }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_aggs(left, out, seen);
-            collect_aggs(right, out, seen);
-        }
-        Expr::UnaryNot(inner) | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            collect_aggs(inner, out, seen);
-        }
-        Expr::Between { expr, low, high } => {
-            collect_aggs(expr, out, seen);
-            collect_aggs(low, out, seen);
-            collect_aggs(high, out, seen);
-        }
-        Expr::InList { expr, list } => {
-            collect_aggs(expr, out, seen);
-            for item in list {
-                collect_aggs(item, out, seen);
-            }
-        }
-        _ => {}
+        return;
+    }
+    for child in expr.children() {
+        collect_aggs(child, out, seen);
     }
 }

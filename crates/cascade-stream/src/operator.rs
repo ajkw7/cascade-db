@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use cascade_core::{CascadeError, CdcOp, Result, Row, Scalar, StreamRecord, Watermark};
 use cascade_state::{CheckpointHandle, LsmConfig, LsmStateStore};
 
+use crate::state::{decode_record, decode_window_row, encode_record, encode_window_row};
 use crate::watermark::MultiInputWatermarkTracker;
 use crate::window::{
     AggSpec, LateDataConfig, LateEmissionMode, RetractableAccumulator, TimeWindow, WindowAssigner,
@@ -17,6 +18,9 @@ const CF_WINDOW_ACC: &str = "window_acc";
 const CF_WINDOW_EMITTED: &str = "window_emitted";
 const CF_WINDOW_TIMERS: &str = "window_timers";
 const CF_SESSION_WINDOWS: &str = "session_windows";
+
+/// The key that earlier versions gave to groups and rows of -0.0. Now it can only be a text.
+const NEGATIVE_ZERO: &str = "-0";
 
 const TIMER_FIRE: u8 = 0;
 const TIMER_CLEANUP: u8 = 1;
@@ -60,17 +64,24 @@ pub trait StreamOperator {
 }
 
 /// Normalizes upsert-only CDC streams (`+U` without `-U`) into full retraction pairs (`-U`, `+U`)
-/// by storing the latest row per primary key in an LSM state backend.
+/// by storing the latest record per primary key in an LSM state backend. `-U` and `-D` records
+/// are replaced by the stored row, so their own image may hold only the primary key.
 pub struct CdcNormalizerOperator {
     id: String,
     state_dir: PathBuf,
     lsm_config: LsmConfig,
     store: LsmStateStore,
+    primary_key: String,
     next_seq: u64,
 }
 
 impl CdcNormalizerOperator {
-    pub fn new(id: impl Into<String>, state_dir: impl AsRef<Path>, lsm_config: LsmConfig) -> Result<Self> {
+    pub fn new(
+        id: impl Into<String>,
+        state_dir: impl AsRef<Path>,
+        lsm_config: LsmConfig,
+        primary_key: impl Into<String>,
+    ) -> Result<Self> {
         let state_dir = state_dir.as_ref().to_path_buf();
         let store = LsmStateStore::open(&state_dir, lsm_config.clone())?;
         Ok(Self {
@@ -78,8 +89,27 @@ impl CdcNormalizerOperator {
             state_dir,
             lsm_config,
             store,
+            primary_key: primary_key.into(),
             next_seq: 1,
         })
+    }
+
+    /// The key under which the state holds the row with primary key `value`.
+    ///
+    /// Earlier versions kept -0.0 under the key "-0", apart from "0". A row found there goes on
+    /// being used, by zeros of either sign. If there are rows under both keys, the sign decides
+    /// as it did then, so that the row that was counted is retracted.
+    fn stored_key(&self, value: &Scalar) -> Result<String> {
+        if is_zero(Some(value)) {
+            let has_state = |key: &str| -> Result<bool> {
+                Ok(self.store.get(CF_CDC_PK, key.as_bytes())?.is_some())
+            };
+            let negative = value.as_f64().is_some_and(f64::is_sign_negative);
+            if has_state(NEGATIVE_ZERO)? && (negative || !has_state("0")?) {
+                return Ok(NEGATIVE_ZERO.to_string());
+            }
+        }
+        Ok(value.to_key_string())
     }
 }
 
@@ -88,41 +118,54 @@ impl StreamOperator for CdcNormalizerOperator {
         &self.id
     }
 
-    fn process_record(&mut self, _input_idx: usize, record: StreamRecord) -> Result<OperatorOutput> {
-        let key_bytes = record.key.as_bytes();
+    fn process_record(
+        &mut self,
+        _input_idx: usize,
+        mut record: StreamRecord,
+    ) -> Result<OperatorOutput> {
+        let pk_value = record.payload.get(&self.primary_key).ok_or_else(|| {
+            CascadeError::Stream(format!(
+                "CDC row missing primary key field '{}'",
+                self.primary_key
+            ))
+        })?;
+        let pk = self.stored_key(pk_value)?;
         let mut out = OperatorOutput::default();
 
         match record.op {
-            CdcOp::Insert => {
-                let encoded = serde_json::to_vec(&record.payload)?;
-                self.store.put(CF_CDC_PK, key_bytes, &encoded)?;
-                out.records.push(record);
-            }
-            CdcOp::UpdateBefore => {
-                out.records.push(record);
-            }
-            CdcOp::UpdateAfter => {
-                if let Some(prev_bytes) = self.store.get(CF_CDC_PK, key_bytes)? {
-                    let prev_row: Row = serde_json::from_slice(&prev_bytes)?;
-                    let seq = self.next_seq;
-                    self.next_seq += 1;
-                    out.records.push(StreamRecord::new(
-                        record.key.clone(),
-                        record.event_time_ms,
-                        CdcOp::UpdateBefore,
-                        prev_row,
-                        seq,
-                    ));
+            CdcOp::UpdateBefore | CdcOp::Delete => {
+                if let Some(prev_bytes) = self.store.get(CF_CDC_PK, pk.as_bytes())? {
+                    // Retract the row as it was counted: same values, key and event time.
+                    let prev = decode_record(&prev_bytes)?;
+                    record.key = prev.key;
+                    record.event_time_ms = prev.event_time_ms;
+                    record.payload = prev.payload;
+                    // A following `+U` must not retract it again.
+                    self.store.delete(CF_CDC_PK, pk.as_bytes())?;
+                } else if record.payload.holds_only_key(&self.primary_key) {
+                    return Err(CascadeError::Stream(format!(
+                        "cannot retract row {}={pk} ({}): its 'before' image holds only the \
+                         primary key, and no earlier version of the row was seen",
+                        self.primary_key, record.op
+                    )));
                 }
-                let encoded = serde_json::to_vec(&record.payload)?;
-                self.store.put(CF_CDC_PK, key_bytes, &encoded)?;
-                out.records.push(record);
             }
-            CdcOp::Delete => {
-                self.store.delete(CF_CDC_PK, key_bytes)?;
-                out.records.push(record);
+            CdcOp::Insert | CdcOp::UpdateAfter => {
+                if record.op == CdcOp::UpdateAfter
+                    && let Some(prev_bytes) = self.store.get(CF_CDC_PK, pk.as_bytes())?
+                {
+                    // Keep the key and event time under which the old row was counted.
+                    let mut prev = decode_record(&prev_bytes)?;
+                    prev.op = CdcOp::UpdateBefore;
+                    prev.sequence_id = self.next_seq;
+                    self.next_seq += 1;
+                    out.records.push(prev);
+                }
+                let encoded = encode_record(&record)?;
+                self.store.put(CF_CDC_PK, pk.as_bytes(), &encoded)?;
             }
         }
+        out.records.push(record);
 
         Ok(out)
     }
@@ -140,9 +183,9 @@ impl StreamOperator for CdcNormalizerOperator {
         shared_sst_dir: &Path,
         op_ckpt_dir: &Path,
     ) -> Result<OperatorCheckpointMeta> {
-        let handle = self
-            .store
-            .create_incremental_checkpoint(checkpoint_id, shared_sst_dir, op_ckpt_dir)?;
+        let handle =
+            self.store
+                .create_incremental_checkpoint(checkpoint_id, shared_sst_dir, op_ckpt_dir)?;
         Ok(OperatorCheckpointMeta {
             operator_id: self.id.clone(),
             checkpoint_id,
@@ -195,6 +238,10 @@ pub struct WindowAggregateOperator {
     wm_tracker: MultiInputWatermarkTracker,
     metrics: WindowMetrics,
     next_seq: u64,
+    retracts_stored_rows: bool,
+    /// Whether the state has windows under `NEGATIVE_ZERO`. Whether they are of the number or of
+    /// a text is not known before a record shows the type of the key.
+    has_negative_zero: bool,
 }
 
 impl WindowAggregateOperator {
@@ -211,6 +258,7 @@ impl WindowAggregateOperator {
     ) -> Result<Self> {
         let state_dir = state_dir.as_ref().to_path_buf();
         let store = LsmStateStore::open(&state_dir, lsm_config.clone())?;
+        let has_negative_zero = !windows_of(&store, NEGATIVE_ZERO)?.is_empty();
         Ok(Self {
             id: id.into(),
             state_dir,
@@ -223,7 +271,48 @@ impl WindowAggregateOperator {
             wm_tracker: MultiInputWatermarkTracker::new(num_inputs),
             metrics: WindowMetrics::default(),
             next_seq: 1,
+            retracts_stored_rows: false,
+            has_negative_zero,
         })
+    }
+
+    /// Declares that retractions come from a `CdcNormalizerOperator`, which makes them carry
+    /// the same payload as the row they retract.
+    pub(crate) fn set_retracts_stored_rows(&mut self) {
+        self.retracts_stored_rows = true;
+    }
+
+    /// Refuses a retraction whose payload lacks the values to retract. This operator keeps
+    /// only aggregates, so it cannot look them up, and going on would count the row out of
+    /// some aggregates but not of others.
+    fn check_retraction(&self, record: &StreamRecord) -> Result<()> {
+        if self.retracts_stored_rows || !record.op.is_retraction() {
+            return Ok(());
+        }
+        let row = &record.payload;
+        let fields: Vec<&str> = self
+            .agg_specs
+            .iter()
+            .filter_map(|s| s.field.as_deref())
+            .collect();
+        let missing = fields.iter().find(|f| row.get(f).is_none());
+        // Some sources fill the columns they do not log with NULL.
+        let only_nulls = !fields.is_empty()
+            && row.get(&self.key_name).is_some_and(Scalar::is_null)
+            && fields
+                .iter()
+                .all(|f| row.get(f).is_some_and(Scalar::is_null));
+        let problem = match missing {
+            Some(field) => format!("has no field '{field}'"),
+            None if only_nulls => "has only NULL values".to_string(),
+            None => return Ok(()),
+        };
+        Err(CascadeError::Stream(format!(
+            "cannot retract a row of key '{}' ({}): its 'before' image {problem}; if it holds \
+             only the primary key, the previous row must be looked up by primary key \
+             (CdcNormalizerOperator, --primary-key)",
+            record.key, record.op
+        )))
     }
 
     pub fn metrics(&self) -> &WindowMetrics {
@@ -240,11 +329,7 @@ impl WindowAggregateOperator {
         Ok(out)
     }
 
-    fn apply_record_to_accs(
-        &self,
-        accs: &mut [RetractableAccumulator],
-        record: &StreamRecord,
-    ) {
+    fn apply_record_to_accs(&self, accs: &mut [RetractableAccumulator], record: &StreamRecord) {
         for (acc, spec) in accs.iter_mut().zip(self.agg_specs.iter()) {
             let val = spec.field.as_deref().and_then(|f| record.payload.get(f));
             acc.accumulate(record.op, val);
@@ -289,7 +374,7 @@ impl WindowAggregateOperator {
         let new_row = self.build_window_row(key, window, &accs);
 
         let prev_row: Option<Row> = match self.store.get(CF_WINDOW_EMITTED, &wkey)? {
-            Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Some(bytes) => Some(decode_window_row(&bytes)?),
             None => None,
         };
 
@@ -333,7 +418,7 @@ impl WindowAggregateOperator {
             out.records.push(emit);
         }
 
-        let encoded = serde_json::to_vec(&new_row)?;
+        let encoded = encode_window_row(&new_row)?;
         self.store.put(CF_WINDOW_EMITTED, &wkey, &encoded)?;
         self.metrics.windows_fired += 1;
         Ok(())
@@ -354,10 +439,7 @@ impl WindowAggregateOperator {
 
     fn register_window_timers(&mut self, key: &str, window: TimeWindow) -> Result<()> {
         let fire_key = timer_key(window.max_timestamp(), TIMER_FIRE, key, window);
-        let cleanup_ts = window
-            .max_timestamp()
-            .saturating_add(self.late_config.allowed_lateness_ms);
-        let cleanup_key = timer_key(cleanup_ts, TIMER_CLEANUP, key, window);
+        let cleanup_key = timer_key(self.cutoff(window), TIMER_CLEANUP, key, window);
         self.store.put(CF_WINDOW_TIMERS, &fire_key, &[1])?;
         self.store.put(CF_WINDOW_TIMERS, &cleanup_key, &[1])?;
         Ok(())
@@ -365,10 +447,7 @@ impl WindowAggregateOperator {
 
     fn delete_window_timers(&mut self, key: &str, window: TimeWindow) -> Result<()> {
         let fire_key = timer_key(window.max_timestamp(), TIMER_FIRE, key, window);
-        let cleanup_ts = window
-            .max_timestamp()
-            .saturating_add(self.late_config.allowed_lateness_ms);
-        let cleanup_key = timer_key(cleanup_ts, TIMER_CLEANUP, key, window);
+        let cleanup_key = timer_key(self.cutoff(window), TIMER_CLEANUP, key, window);
         self.store.delete(CF_WINDOW_TIMERS, &fire_key)?;
         self.store.delete(CF_WINDOW_TIMERS, &cleanup_key)?;
         Ok(())
@@ -391,10 +470,122 @@ impl WindowAggregateOperator {
         Ok(())
     }
 
+    /// Moves the windows of -0.0, which earlier versions kept apart, to the key "0". Where that
+    /// has a window too, the two become one, and sessions merge as if all records had come under
+    /// one key. Rows emitted under the old key are retracted.
+    fn merge_negative_zero(&mut self, out: &mut OperatorOutput) -> Result<()> {
+        const KEY: &str = "0";
+        for old_w in windows_of(&self.store, NEGATIVE_ZERO)? {
+            // Its cleanup timer is due, and no record can join it.
+            if self.is_expired(old_w) {
+                continue;
+            }
+            let (window, mut accs) = self.window_accs(KEY, old_w, out)?;
+            let old_key = window_state_key(NEGATIVE_ZERO, old_w);
+            if let Some(bytes) = self.store.get(CF_WINDOW_ACC, &old_key)? {
+                let old_accs: Vec<RetractableAccumulator> = serde_json::from_slice(&bytes)?;
+                for (dst, src) in accs.iter_mut().zip(old_accs.iter()) {
+                    dst.merge(src);
+                }
+            }
+            self.remove_merged_window(NEGATIVE_ZERO, old_w, out)?;
+            self.store_window(KEY, window, &accs, out)?;
+        }
+        if matches!(self.assigner, WindowAssigner::Session { .. }) {
+            let mut sessions = self.load_sessions(NEGATIVE_ZERO)?;
+            sessions.retain(|s| self.is_expired(*s));
+            self.save_sessions(NEGATIVE_ZERO, &sessions)?;
+        }
+        Ok(())
+    }
+
+    /// Finds the window of `key` that covers `candidate`, and what it has aggregated so far.
+    fn window_accs(
+        &mut self,
+        key: &str,
+        candidate: TimeWindow,
+        out: &mut OperatorOutput,
+    ) -> Result<(TimeWindow, Vec<RetractableAccumulator>)> {
+        if matches!(self.assigner, WindowAssigner::Session { .. }) {
+            return self.assign_and_merge_session(key, candidate, out);
+        }
+        let existing = match self
+            .store
+            .get(CF_WINDOW_ACC, &window_state_key(key, candidate))?
+        {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => self.empty_accs(),
+        };
+        Ok((candidate, existing))
+    }
+
+    /// Stores a changed window, and emits it if the watermark has passed it already.
+    fn store_window(
+        &mut self,
+        key: &str,
+        window: TimeWindow,
+        accs: &[RetractableAccumulator],
+        out: &mut OperatorOutput,
+    ) -> Result<()> {
+        let encoded = serde_json::to_vec(accs)?;
+        self.store
+            .put(CF_WINDOW_ACC, &window_state_key(key, window), &encoded)?;
+        if self.wm_tracker.current() < window.max_timestamp() {
+            return self.register_window_timers(key, window);
+        }
+        self.emit_window(key, window, true, out)?;
+        let cleanup_key = timer_key(self.cutoff(window), TIMER_CLEANUP, key, window);
+        self.store.put(CF_WINDOW_TIMERS, &cleanup_key, &[1])
+    }
+
+    /// Removes the state of a window that became part of another one, and retracts its row.
+    fn remove_merged_window(
+        &mut self,
+        key: &str,
+        window: TimeWindow,
+        out: &mut OperatorOutput,
+    ) -> Result<()> {
+        let wkey = window_state_key(key, window);
+        if self.late_config.emission_mode == LateEmissionMode::AccumulatingAndRetracting
+            && let Some(bytes) = self.store.get(CF_WINDOW_EMITTED, &wkey)?
+        {
+            let mut retract = StreamRecord::new(
+                key.to_string(),
+                window.max_timestamp(),
+                CdcOp::Delete,
+                decode_window_row(&bytes)?,
+                self.next_seq,
+            );
+            retract.is_late_update = true;
+            self.next_seq += 1;
+            out.records.push(retract);
+            self.metrics.retractions_emitted += 1;
+        }
+        self.store.delete(CF_WINDOW_ACC, &wkey)?;
+        self.store.delete(CF_WINDOW_EMITTED, &wkey)?;
+        self.delete_window_timers(key, window)
+    }
+
+    /// The watermark at which the state of `window` is purged.
+    fn cutoff(&self, window: TimeWindow) -> i64 {
+        window
+            .max_timestamp()
+            .saturating_add(self.late_config.allowed_lateness_ms)
+    }
+
+    /// Whether the state of `window` has been purged, so that no record can join it.
+    /// Purging happens once the watermark reaches the cutoff (see `fire_timers_up_to`).
+    fn is_expired(&self, window: TimeWindow) -> bool {
+        self.wm_tracker.current() >= self.cutoff(window)
+    }
+
+    /// Merges `candidate` with the sessions it overlaps, retracting the rows emitted for them.
+    /// Changes nothing if the merged session is expired.
     fn assign_and_merge_session(
         &mut self,
         key: &str,
         candidate: TimeWindow,
+        out: &mut OperatorOutput,
     ) -> Result<(TimeWindow, Vec<RetractableAccumulator>)> {
         let sessions = self.load_sessions(key)?;
         let mut merged_window = candidate;
@@ -432,6 +623,10 @@ impl WindowAggregateOperator {
             remaining = still_remaining;
         }
 
+        if self.is_expired(merged_window) {
+            return Ok((merged_window, merged_accs));
+        }
+
         for old_w in absorbed {
             let old_key = window_state_key(key, old_w);
             if let Some(bytes) = self.store.get(CF_WINDOW_ACC, &old_key)? {
@@ -441,9 +636,7 @@ impl WindowAggregateOperator {
                 }
             }
             if old_w != merged_window {
-                self.store.delete(CF_WINDOW_ACC, &old_key)?;
-                self.store.delete(CF_WINDOW_EMITTED, &old_key)?;
-                self.delete_window_timers(key, old_w)?;
+                self.remove_merged_window(key, old_w, out)?;
             }
         }
 
@@ -495,29 +688,32 @@ impl StreamOperator for WindowAggregateOperator {
         &self.id
     }
 
-    fn process_record(&mut self, _input_idx: usize, record: StreamRecord) -> Result<OperatorOutput> {
+    fn process_record(
+        &mut self,
+        _input_idx: usize,
+        record: StreamRecord,
+    ) -> Result<OperatorOutput> {
+        self.check_retraction(&record)?;
         let mut out = OperatorOutput::default();
         let current_wm = self.wm_tracker.current();
-        let key = record.key.clone();
+        let key_value = record.payload.get(&self.key_name);
+        // The keys of a column are all numbers or all texts.
+        if self.has_negative_zero && key_value.is_some_and(|v| v.as_f64().is_some()) {
+            self.merge_negative_zero(&mut out)?;
+            self.has_negative_zero = false;
+        }
+        // The key of a retracted row is the one that an earlier version stored with it.
+        let key = if record.key == NEGATIVE_ZERO && is_zero(key_value) {
+            "0"
+        } else {
+            &record.key
+        };
 
         let candidates = self.assigner.assign(record.event_time_ms);
         for candidate in candidates {
-            let (window, mut accs) = if matches!(self.assigner, WindowAssigner::Session { .. }) {
-                self.assign_and_merge_session(&key, candidate)?
-            } else {
-                let wkey = window_state_key(&key, candidate);
-                let existing = match self.store.get(CF_WINDOW_ACC, &wkey)? {
-                    Some(bytes) => serde_json::from_slice(&bytes)?,
-                    None => self.empty_accs(),
-                };
-                (candidate, existing)
-            };
+            let (window, mut accs) = self.window_accs(key, candidate, &mut out)?;
 
-            let cutoff = window
-                .max_timestamp()
-                .saturating_add(self.late_config.allowed_lateness_ms);
-
-            if current_wm > cutoff {
+            if self.is_expired(window) {
                 if let Some(tag) = &self.late_config.side_output_tag {
                     let mut late_rec = record.clone();
                     late_rec.is_late_update = true;
@@ -530,20 +726,12 @@ impl StreamOperator for WindowAggregateOperator {
             }
 
             self.apply_record_to_accs(&mut accs, &record);
-            let wkey = window_state_key(&key, window);
-            let encoded = serde_json::to_vec(&accs)?;
-            self.store.put(CF_WINDOW_ACC, &wkey, &encoded)?;
-
             if current_wm >= window.max_timestamp() {
                 self.metrics.late_events_updated += 1;
-                self.emit_window(&key, window, true, &mut out)?;
-                let cleanup_ts = cutoff;
-                let cleanup_key = timer_key(cleanup_ts, TIMER_CLEANUP, &key, window);
-                self.store.put(CF_WINDOW_TIMERS, &cleanup_key, &[1])?;
             } else {
                 self.metrics.on_time_events += 1;
-                self.register_window_timers(&key, window)?;
             }
+            self.store_window(key, window, &accs, &mut out)?;
         }
 
         Ok(out)
@@ -564,9 +752,9 @@ impl StreamOperator for WindowAggregateOperator {
         shared_sst_dir: &Path,
         op_ckpt_dir: &Path,
     ) -> Result<OperatorCheckpointMeta> {
-        let handle = self
-            .store
-            .create_incremental_checkpoint(checkpoint_id, shared_sst_dir, op_ckpt_dir)?;
+        let handle =
+            self.store
+                .create_incremental_checkpoint(checkpoint_id, shared_sst_dir, op_ckpt_dir)?;
         let wm_json = serde_json::to_vec(&self.wm_tracker)?;
         let metrics_json = serde_json::to_vec(&self.metrics)?;
         Ok(OperatorCheckpointMeta {
@@ -591,6 +779,7 @@ impl StreamOperator for WindowAggregateOperator {
             op_ckpt_dir,
             self.lsm_config.clone(),
         )?;
+        self.has_negative_zero = !windows_of(&self.store, NEGATIVE_ZERO)?.is_empty();
         if let Some(wm_bytes) = &meta.watermark_tracker_json {
             self.wm_tracker = serde_json::from_slice(wm_bytes)?;
         }
@@ -631,7 +820,11 @@ where
         &self.id
     }
 
-    fn process_record(&mut self, _input_idx: usize, record: StreamRecord) -> Result<OperatorOutput> {
+    fn process_record(
+        &mut self,
+        _input_idx: usize,
+        record: StreamRecord,
+    ) -> Result<OperatorOutput> {
         let mut out = OperatorOutput::default();
         if (self.predicate)(&record) {
             out.records.push(record);
@@ -673,6 +866,31 @@ where
     }
 }
 
+fn is_zero(value: Option<&Scalar>) -> bool {
+    value.and_then(Scalar::as_f64) == Some(0.0)
+}
+
+/// The windows of `key` in the state, by start.
+fn windows_of(store: &LsmStateStore, key: &str) -> Result<Vec<TimeWindow>> {
+    let prefix = [key.as_bytes(), &[0]].concat();
+    let mut windows = Vec::new();
+    for (raw, _) in store.scan_prefix(CF_WINDOW_ACC, &prefix)? {
+        // Longer ones are of a text key that goes on after a NUL.
+        if let Some((start, end)) = raw
+            .get(prefix.len()..)
+            .and_then(|bounds| bounds.split_first_chunk::<8>())
+            && let Ok(end) = end.try_into()
+        {
+            windows.push(TimeWindow::new(
+                i64::from_be_bytes(*start),
+                i64::from_be_bytes(end),
+            ));
+        }
+    }
+    windows.sort();
+    Ok(windows)
+}
+
 fn window_state_key(key: &str, window: TimeWindow) -> Vec<u8> {
     let mut out = Vec::with_capacity(key.len() + 1 + 16);
     out.extend_from_slice(key.as_bytes());
@@ -707,7 +925,9 @@ fn decode_timer_key(raw: &[u8]) -> Option<(i64, u8, String, TimeWindow)> {
     let window_start_offset = rest.len().checked_sub(16)?;
     let key_part = rest.get(..window_start_offset)?;
     let sep_pos = key_part.iter().rposition(|&b| b == 0)?;
-    let key = std::str::from_utf8(key_part.get(..sep_pos)?).ok()?.to_string();
+    let key = std::str::from_utf8(key_part.get(..sep_pos)?)
+        .ok()?
+        .to_string();
     let start_ms = i64::from_be_bytes(
         rest.get(window_start_offset..window_start_offset + 8)?
             .try_into()

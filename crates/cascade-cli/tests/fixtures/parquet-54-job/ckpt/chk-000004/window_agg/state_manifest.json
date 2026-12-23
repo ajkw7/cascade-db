@@ -1,0 +1,29 @@
+{
+  "checkpoint_id": 4,
+  "manifest": {
+    "next_sst_id": 6,
+    "next_seq": 145,
+    "wal_id": 5,
+    "generation": 5,
+    "levels": [
+      [],
+      [
+        {
+          "id": 5,
+          "level": 1,
+          "file_name": "sst-000005-0cf65985d196935c.sst",
+          "file_size": 941,
+          "entry_count": 6
+        }
+      ],
+      []
+    ]
+  },
+  "shared_sst_files": [
+    "sst-000005-0cf65985d196935c.sst"
+  ],
+  "newly_uploaded_ssts": [
+    "sst-000005-0cf65985d196935c.sst"
+  ],
+  "total_bytes": 941
+}

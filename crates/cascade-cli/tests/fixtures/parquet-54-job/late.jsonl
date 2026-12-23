@@ -1,0 +1,4 @@
+{"key":"us","event_time_ms":-15000,"op":"Insert","payload":{"amount":10.5,"region":"us"},"is_late_update":true,"sequence_id":11}
+{"key":"eu","event_time_ms":-4000,"op":"Insert","payload":{"amount":21.5,"region":"eu"},"is_late_update":true,"sequence_id":22}
+{"key":"us","event_time_ms":7000,"op":"Insert","payload":{"amount":32.5,"region":"us"},"is_late_update":true,"sequence_id":33}
+{"key":"us","event_time_ms":18000,"op":"Insert","payload":{"amount":43.5,"region":"us"},"is_late_update":true,"sequence_id":44}

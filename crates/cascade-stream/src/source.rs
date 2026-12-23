@@ -74,6 +74,18 @@ impl JsonlCdcSource {
         key_field: impl Into<String>,
         ts_field: impl Into<String>,
     ) -> Result<Self> {
+        Self::open_with_primary_key(id, path, key_field, ts_field, None)
+    }
+
+    /// Like `open`, but also accepts `before` images that hold only the field `primary_key`.
+    /// The records must then pass through a `CdcNormalizerOperator` for that field.
+    pub fn open_with_primary_key(
+        id: impl Into<String>,
+        path: impl Into<PathBuf>,
+        key_field: impl Into<String>,
+        ts_field: impl Into<String>,
+        primary_key: Option<&str>,
+    ) -> Result<Self> {
         let path = path.into();
         let key_field = key_field.into();
         let ts_field = ts_field.into();
@@ -95,7 +107,7 @@ impl JsonlCdcSource {
 
             if val.get("op").is_some() && val.get("ts_ms").is_some() {
                 let env: CdcEnvelope = serde_json::from_value(val)?;
-                let expanded = env.into_stream_records(&key_field, seq)?;
+                let expanded = env.into_stream_records_with_pk(&key_field, primary_key, seq)?;
                 seq += expanded.len() as u64;
                 records.extend(expanded);
             } else if let serde_json::Value::Object(map) = val {
@@ -147,6 +159,17 @@ impl JsonlCdcSource {
         &self.ts_field
     }
 
+    /// Whether any update lacks its `before` image, so that aggregating it needs a
+    /// `CdcNormalizerOperator`.
+    pub fn has_update_without_before(&self) -> bool {
+        // An envelope with a `before` image expands to adjacent `-U` and `+U` records.
+        let mut prev = None;
+        self.records.iter().any(|r| {
+            let before = prev.replace(r.op);
+            r.op == CdcOp::UpdateAfter && before != Some(CdcOp::UpdateBefore)
+        })
+    }
+
     pub fn total_records(&self) -> usize {
         self.records.len()
     }
@@ -171,7 +194,14 @@ impl StreamSource for JsonlCdcSource {
     }
 
     fn restore_offset(&mut self, offset: u64) -> Result<()> {
-        self.offset = (offset as usize).min(self.records.len());
+        if offset > self.records.len() as u64 {
+            return Err(CascadeError::Stream(format!(
+                "cannot resume {} at record {offset}: it has only {} records",
+                self.path.display(),
+                self.records.len()
+            )));
+        }
+        self.offset = offset as usize;
         Ok(())
     }
 }
@@ -201,7 +231,9 @@ impl ArrowBatchSource {
                         CascadeError::Stream(format!("Arrow batch missing key field '{key_field}'"))
                     })?;
                 let ts_ms = row.get_ts(ts_field).ok_or_else(|| {
-                    CascadeError::Stream(format!("Arrow batch missing timestamp field '{ts_field}'"))
+                    CascadeError::Stream(format!(
+                        "Arrow batch missing timestamp field '{ts_field}'"
+                    ))
                 })?;
                 records.push(StreamRecord::new(key, ts_ms, CdcOp::Insert, row, seq));
                 seq += 1;

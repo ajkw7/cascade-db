@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use cascade_core::durable::{replace_and_sync, sync_dir};
 use cascade_core::{AlignmentMode, CascadeError, CheckpointBarrier, Result, StreamMessage};
 
 use crate::operator::OperatorCheckpointMeta;
+
+const METADATA_FILE: &str = "_metadata.json";
 
 /// Action returned by `BarrierAligner` upon receiving a message on a channel.
 #[derive(Clone, Debug)]
@@ -75,7 +78,11 @@ impl BarrierAligner {
         }
     }
 
-    fn on_barrier(&mut self, input_idx: usize, barrier: CheckpointBarrier) -> Result<BarrierAction> {
+    fn on_barrier(
+        &mut self,
+        input_idx: usize,
+        barrier: CheckpointBarrier,
+    ) -> Result<BarrierAction> {
         let mode = barrier.mode;
         match self.pending_checkpoint_id {
             None => {
@@ -217,8 +224,15 @@ impl CheckpointCoordinator {
         fs::create_dir_all(&root_dir)?;
         fs::create_dir_all(root_dir.join("shared_ssts"))?;
 
-        let existing = list_completed_checkpoints(&root_dir)?;
-        let next_id = existing.last().map(|c| c.checkpoint_id + 1).unwrap_or(1);
+        let scan = scan_checkpoints(&root_dir)?;
+        // Leave damaged checkpoints alone rather than writing over them.
+        let last_id = scan
+            .completed
+            .iter()
+            .map(|c| c.checkpoint_id)
+            .chain(scan.damaged.iter().filter_map(|d| d.checkpoint_id))
+            .max();
+        let next_id = last_id.map_or(1, |id| id + 1);
 
         Ok(Self {
             root_dir,
@@ -245,7 +259,7 @@ impl CheckpointCoordinator {
         id
     }
 
-    /// Commits a completed checkpoint and garbage-collects obsolete checkpoints and unreferenced SSTables.
+    /// Durably commits a completed checkpoint and garbage-collects obsolete checkpoints and unreferenced SSTables.
     pub fn commit(&self, mut ckpt: CompletedCheckpoint) -> Result<CompletedCheckpoint> {
         let dir = self.checkpoint_dir(ckpt.checkpoint_id);
         fs::create_dir_all(&dir)?;
@@ -264,21 +278,21 @@ impl CheckpointCoordinator {
         ckpt.newly_uploaded_ssts = newly_uploaded;
         ckpt.total_state_bytes = total_bytes;
 
-        let meta_path = dir.join("_metadata.json");
-        let tmp_path = dir.join("_metadata.json.tmp");
-        let data = serde_json::to_vec_pretty(&ckpt)?;
-        fs::write(&tmp_path, &data)?;
-        if meta_path.exists() {
-            let _ = fs::remove_file(&meta_path);
-        }
-        fs::rename(&tmp_path, &meta_path)?;
+        // The metadata makes the checkpoint valid, so everything else must be on disk first.
+        // Operators and sinks sync the files they write.
+        sync_dir(&self.root_dir)?;
+        replace_and_sync(&dir.join(METADATA_FILE), &serde_json::to_vec_pretty(&ckpt)?)?;
 
         self.gc_old_checkpoints()?;
         Ok(ckpt)
     }
 
     fn gc_old_checkpoints(&self) -> Result<()> {
-        let mut all = list_completed_checkpoints(&self.root_dir)?;
+        // Damaged checkpoints are reported when restoring, not on every commit.
+        let CheckpointScan {
+            completed: mut all,
+            damaged,
+        } = scan_checkpoints(&self.root_dir)?;
         if all.len() <= self.max_retained {
             return Ok(());
         }
@@ -288,6 +302,14 @@ impl CheckpointCoordinator {
         for ckpt in obsolete {
             let dir = self.checkpoint_dir(ckpt.checkpoint_id);
             let _ = fs::remove_dir_all(dir);
+        }
+
+        // Damaged checkpoints do not count as retained; they go once they are the oldest.
+        let oldest_retained = all.first().map(|c| c.checkpoint_id);
+        for ckpt in damaged {
+            if ckpt.checkpoint_id.is_some() && ckpt.checkpoint_id < oldest_retained {
+                let _ = fs::remove_dir_all(ckpt.dir);
+            }
         }
 
         // Reference-count SSTs across retained checkpoints.
@@ -316,36 +338,89 @@ impl CheckpointCoordinator {
     }
 }
 
-/// Lists all completed checkpoints sorted ascending by `checkpoint_id`.
-pub fn list_completed_checkpoints(root_dir: &Path) -> Result<Vec<CompletedCheckpoint>> {
+/// A checkpoint whose metadata cannot be decoded.
+struct DamagedCheckpoint {
+    dir: PathBuf,
+    /// ID according to the directory name.
+    checkpoint_id: Option<u64>,
+    error: serde_json::Error,
+}
+
+#[derive(Default)]
+struct CheckpointScan {
+    /// Sorted ascending by `checkpoint_id`.
+    completed: Vec<CompletedCheckpoint>,
+    damaged: Vec<DamagedCheckpoint>,
+}
+
+fn scan_checkpoints(root_dir: &Path) -> Result<CheckpointScan> {
+    let mut scan = CheckpointScan::default();
     if !root_dir.exists() {
-        return Ok(Vec::new());
+        return Ok(scan);
     }
-    let mut results = Vec::new();
     for entry in fs::read_dir(root_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("chk-") || !entry.path().is_dir() {
+        let Some(id_str) = name_str.strip_prefix("chk-") else {
+            continue;
+        };
+        if !entry.path().is_dir() {
             continue;
         }
-        let meta_path = entry.path().join("_metadata.json");
+        let meta_path = entry.path().join(METADATA_FILE);
         if !meta_path.exists() {
             continue;
         }
         let bytes = fs::read(&meta_path)?;
-        let ckpt: CompletedCheckpoint = serde_json::from_slice(&bytes)?;
-        results.push(ckpt);
+        match serde_json::from_slice(&bytes) {
+            Ok(ckpt) => scan.completed.push(ckpt),
+            Err(error) => scan.damaged.push(DamagedCheckpoint {
+                dir: entry.path(),
+                checkpoint_id: id_str.parse().ok(),
+                error,
+            }),
+        }
     }
-    results.sort_by_key(|c| c.checkpoint_id);
-    Ok(results)
+    scan.completed.sort_by_key(|c| c.checkpoint_id);
+    Ok(scan)
 }
 
-/// Returns the latest completed checkpoint in `root_dir`, if any.
+fn warn_about_damaged(scan: &CheckpointScan) {
+    for ckpt in &scan.damaged {
+        eprintln!(
+            "warning: skipping damaged checkpoint {}: {}",
+            ckpt.dir.display(),
+            ckpt.error
+        );
+    }
+}
+
+/// Lists all completed checkpoints sorted ascending by `checkpoint_id`. Damaged ones are
+/// skipped with a warning on stderr.
+pub fn list_completed_checkpoints(root_dir: &Path) -> Result<Vec<CompletedCheckpoint>> {
+    let scan = scan_checkpoints(root_dir)?;
+    warn_about_damaged(&scan);
+    Ok(scan.completed)
+}
+
+/// Returns the latest usable checkpoint in `root_dir`, if any. Damaged ones are skipped with a
+/// warning on stderr, but it is an error if no other is left: starting over must be a
+/// deliberate decision.
 pub fn latest_completed_checkpoint(root_dir: &Path) -> Result<Option<CompletedCheckpoint>> {
-    Ok(list_completed_checkpoints(root_dir)?.pop())
+    let mut scan = scan_checkpoints(root_dir)?;
+    warn_about_damaged(&scan);
+    let latest = scan.completed.pop();
+    if latest.is_none() && !scan.damaged.is_empty() {
+        return Err(CascadeError::Checkpoint(format!(
+            "all checkpoints in {} are damaged; to start over, use a new checkpoint directory \
+             and a new output directory",
+            root_dir.display()
+        )));
+    }
+    Ok(latest)
 }
 
 /// Builds a summary report of retained checkpoints and the shared SSTable pool.
