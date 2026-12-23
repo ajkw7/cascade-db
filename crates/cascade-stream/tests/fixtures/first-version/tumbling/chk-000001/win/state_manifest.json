@@ -1,0 +1,29 @@
+{
+  "checkpoint_id": 1,
+  "manifest": {
+    "next_sst_id": 2,
+    "next_seq": 22,
+    "wal_id": 2,
+    "generation": 1,
+    "levels": [
+      [
+        {
+          "id": 1,
+          "level": 0,
+          "file_name": "sst-000001.sst",
+          "file_size": 2488,
+          "entry_count": 21
+        }
+      ],
+      [],
+      []
+    ]
+  },
+  "shared_sst_files": [
+    "sst-000001.sst"
+  ],
+  "newly_uploaded_ssts": [
+    "sst-000001.sst"
+  ],
+  "total_bytes": 2488
+}

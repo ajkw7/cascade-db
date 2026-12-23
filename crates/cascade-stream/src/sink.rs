@@ -4,11 +4,19 @@ use std::path::PathBuf;
 
 use cascade_core::{Result, StreamRecord};
 
+use crate::state::{decode_records, encode_records, output_line};
+
 /// Checkpointed streaming sink trait.
 pub trait StreamSink {
     fn id(&self) -> &str;
     fn write_record(&mut self, rec: StreamRecord) -> Result<()>;
     fn on_checkpoint_barrier(&mut self, checkpoint_id: u64) -> Result<Vec<u8>>;
+    /// Called once the checkpoint of the last barrier is on disk, so that a restart will not
+    /// take back what was written before it. A crash can come before this call: then
+    /// `restore_from_checkpoint` must catch up on it.
+    fn on_checkpoint_committed(&mut self, _checkpoint_id: u64) -> Result<()> {
+        Ok(())
+    }
     fn restore_from_checkpoint(&mut self, meta: &[u8]) -> Result<()>;
     fn finalize(&mut self) -> Result<()>;
 }
@@ -39,11 +47,11 @@ impl StreamSink for MemorySink {
     }
 
     fn on_checkpoint_barrier(&mut self, _checkpoint_id: u64) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&self.records)?)
+        encode_records(&self.records)
     }
 
     fn restore_from_checkpoint(&mut self, meta: &[u8]) -> Result<()> {
-        self.records = serde_json::from_slice(meta)?;
+        self.records = decode_records(meta)?;
         Ok(())
     }
 
@@ -83,7 +91,7 @@ impl JsonlSideOutputSink {
         let file = File::create(&self.path)?;
         let mut writer = BufWriter::new(file);
         for rec in &self.committed_records {
-            let line = serde_json::to_string(rec)?;
+            let line = output_line(rec)?;
             writeln!(writer, "{line}")?;
         }
         writer.flush()?;
@@ -103,11 +111,11 @@ impl StreamSink for JsonlSideOutputSink {
 
     fn on_checkpoint_barrier(&mut self, _checkpoint_id: u64) -> Result<Vec<u8>> {
         self.flush_all()?;
-        Ok(serde_json::to_vec(&self.committed_records)?)
+        encode_records(&self.committed_records)
     }
 
     fn restore_from_checkpoint(&mut self, meta: &[u8]) -> Result<()> {
-        self.committed_records = serde_json::from_slice(meta)?;
+        self.committed_records = decode_records(meta)?;
         self.flush_all()?;
         Ok(())
     }
@@ -120,7 +128,7 @@ impl StreamSink for JsonlSideOutputSink {
 /// Appends a single JSONL line to a file (utility helper).
 pub fn append_jsonl_record(path: &PathBuf, rec: &StreamRecord) -> Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let line = serde_json::to_string(rec)?;
+    let line = output_line(rec)?;
     writeln!(file, "{line}")?;
     Ok(())
 }

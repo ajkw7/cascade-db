@@ -1,6 +1,7 @@
 //! Core domain types, CDC envelopes, and Apache Arrow conversion helpers for CascadeDB.
 
 pub mod cdc;
+pub mod durable;
 pub mod error;
 pub mod stream_msg;
 pub mod types;
@@ -34,6 +35,30 @@ mod tests {
         set.insert(OrderedF64(f64::NAN));
         set.insert(OrderedF64(f64::NAN));
         assert_eq!(set.len(), 4);
+
+        // The sign of a NaN does not matter either: it is always the greatest.
+        assert_eq!(
+            OrderedF64(-f64::NAN).cmp(&OrderedF64(f64::NAN)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            OrderedF64(-f64::NAN).cmp(&OrderedF64(f64::INFINITY)),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn equal_floats_have_one_key() -> Result<()> {
+        let key = |v| Scalar::Float64(OrderedF64(v)).to_key_string();
+        assert_eq!([key(-0.0), key(0.0), key(-0.5)], ["0", "0", "-0.5"]);
+        assert_eq!([key(-f64::NAN), key(f64::NAN)], ["NaN", "NaN"]);
+
+        // A column of text shows the value itself.
+        let schema = TableSchema::new(vec![ColumnSpec::new("t", ColumnType::Utf8, true)]);
+        let row = Row::new().with_field("t", Scalar::Float64(OrderedF64(-0.0)));
+        let rows = record_batch_to_rows(&rows_to_record_batch(&schema, &[row])?)?;
+        assert_eq!(rows[0].get_str("t"), Some("-0"));
+        Ok(())
     }
 
     #[test]

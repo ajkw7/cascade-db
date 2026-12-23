@@ -33,7 +33,9 @@ impl WatermarkGenerator for BoundedOutOfOrderness {
         if event_time_ms > self.max_seen_ms {
             self.max_seen_ms = event_time_ms;
         }
-        let candidate = self.max_seen_ms.saturating_sub(self.max_out_of_orderness_ms);
+        let candidate = self
+            .max_seen_ms
+            .saturating_sub(self.max_out_of_orderness_ms);
         if candidate > self.last_emitted_ms {
             self.last_emitted_ms = candidate;
             Some(Watermark(candidate))

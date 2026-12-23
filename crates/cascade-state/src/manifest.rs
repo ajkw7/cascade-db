@@ -1,9 +1,9 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use cascade_core::durable::write_and_sync;
 use cascade_core::{CascadeError, Result};
 
 /// Metadata describing an immutable SSTable file in the LSM tree.
@@ -90,19 +90,8 @@ impl ManifestState {
     }
 }
 
-pub(crate) fn write_and_sync(path: &Path, data: &[u8]) -> Result<()> {
-    let mut f = File::create(path)?;
-    f.write_all(data)?;
-    f.flush()?;
-    f.sync_all()?;
-    Ok(())
-}
-
-/// Windows-safe file replacement helper.
+/// Atomically replaces `to` with `from` (`fs::rename` also overwrites on Windows).
 pub(crate) fn replace_file(from: &Path, to: &Path) -> Result<()> {
-    if to.exists() {
-        let _ = fs::remove_file(to);
-    }
     fs::rename(from, to)?;
     Ok(())
 }

@@ -1,0 +1,39 @@
+# Config for `cargo deny check` (https://github.com/EmbarkStudios/cargo-deny),
+# run in CI by the `deny` job.
+
+[graph]
+targets = []
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # chrono 0.4.x is flagged unmaintained (RUSTSEC-2026-0543); transitive/workspace-wide migration tracked separately.
+    "RUSTSEC-2026-0543",
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

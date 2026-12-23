@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cascade_core::{
-    AlignmentMode, CheckpointBarrier, Result, StreamMessage, StreamRecord, Watermark,
+    AlignmentMode, CascadeError, CheckpointBarrier, Result, StreamMessage, StreamRecord, Watermark,
 };
 
 use crate::checkpoint::{
     BarrierAction, BarrierAligner, CheckpointCoordinator, CompletedCheckpoint,
 };
-use crate::operator::{OperatorCheckpointMeta, StreamOperator, WindowAggregateOperator};
+use crate::operator::{
+    CdcNormalizerOperator, OperatorCheckpointMeta, StreamOperator, WindowAggregateOperator,
+};
 use crate::sink::StreamSink;
 use crate::source::StreamSource;
 use crate::watermark::{BoundedOutOfOrderness, WatermarkGenerator};
@@ -44,6 +46,14 @@ pub struct PipelineRunStats {
     pub last_checkpoint_id: Option<u64>,
 }
 
+/// State of the pipeline's stages behind the sources, taken for one checkpoint.
+#[derive(Default)]
+struct StageSnapshots {
+    operators: BTreeMap<String, OperatorCheckpointMeta>,
+    sink_states: BTreeMap<String, Vec<u8>>,
+    side_output_states: BTreeMap<String, Vec<u8>>,
+}
+
 /// Single-process Flink-lite execution runtime supporting multi-source fan-in,
 /// watermark generation, Chandy-Lamport checkpointing (Aligned & Unaligned),
 /// and deterministic crash recovery.
@@ -51,6 +61,7 @@ pub struct StreamPipeline {
     config: PipelineConfig,
     sources: Vec<Box<dyn StreamSource>>,
     wm_gens: Vec<BoundedOutOfOrderness>,
+    normalizer: Option<CdcNormalizerOperator>,
     window_op: WindowAggregateOperator,
     sink: Box<dyn StreamSink>,
     side_sink: Option<Box<dyn StreamSink>>,
@@ -80,6 +91,7 @@ impl StreamPipeline {
             config,
             sources,
             wm_gens,
+            normalizer: None,
             window_op,
             sink,
             side_sink,
@@ -87,6 +99,15 @@ impl StreamPipeline {
             aligner,
             stats: PipelineRunStats::default(),
         })
+    }
+
+    /// Passes source records through `normalizer` before the window operator. Needed when
+    /// sources deliver updates without the `before` image of the row, or images that hold only
+    /// the primary key.
+    pub fn with_normalizer(mut self, normalizer: CdcNormalizerOperator) -> Self {
+        self.window_op.set_retracts_stored_rows();
+        self.normalizer = Some(normalizer);
+        self
     }
 
     pub fn stats(&self) -> &PipelineRunStats {
@@ -105,7 +126,13 @@ impl StreamPipeline {
         self.side_sink.as_deref()
     }
 
-    pub fn into_parts(self) -> (WindowAggregateOperator, Box<dyn StreamSink>, Option<Box<dyn StreamSink>>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        WindowAggregateOperator,
+        Box<dyn StreamSink>,
+        Option<Box<dyn StreamSink>>,
+    ) {
         (self.window_op, self.sink, self.side_sink)
     }
 
@@ -139,7 +166,7 @@ impl StreamPipeline {
         }
 
         let num_inputs = self.sources.len();
-        let mut op_meta: Option<OperatorCheckpointMeta> = None;
+        let mut snapshot = None;
         let mut in_flight_captured: BTreeMap<usize, Vec<StreamMessage>> = BTreeMap::new();
 
         for ch in 0..num_inputs {
@@ -160,15 +187,13 @@ impl StreamPipeline {
                     checkpoint_id,
                     drained,
                 } => {
-                    let meta = self.snapshot_window_op(checkpoint_id)?;
-                    op_meta = Some(meta);
+                    snapshot = Some(self.snapshot_stages(checkpoint_id)?);
                     for (dch, dmsg) in drained {
                         self.dispatch_message(dch, dmsg)?;
                     }
                 }
                 BarrierAction::SnapshotAndStartRecording { checkpoint_id } => {
-                    let meta = self.snapshot_window_op(checkpoint_id)?;
-                    op_meta = Some(meta);
+                    snapshot = Some(self.snapshot_stages(checkpoint_id)?);
                 }
                 BarrierAction::FinishInFlightCapture { in_flight, .. } => {
                     in_flight_captured = in_flight;
@@ -177,20 +202,15 @@ impl StreamPipeline {
             }
         }
 
-        let sink_state = self.sink.on_checkpoint_barrier(checkpoint_id)?;
-        let mut sink_states = BTreeMap::new();
-        sink_states.insert(self.sink.id().to_string(), sink_state);
-
-        let mut side_output_states = BTreeMap::new();
-        if let Some(side) = &mut self.side_sink {
-            let side_state = side.on_checkpoint_barrier(checkpoint_id)?;
-            side_output_states.insert(side.id().to_string(), side_state);
-        }
-
-        let mut operators = BTreeMap::new();
-        if let Some(meta) = op_meta {
-            operators.insert(meta.operator_id.clone(), meta);
-        }
+        let StageSnapshots {
+            operators,
+            sink_states,
+            side_output_states,
+        } = match snapshot {
+            Some(s) => s,
+            // Without sources no barrier arrives.
+            None => self.snapshot_stages(checkpoint_id)?,
+        };
 
         let ckpt = CompletedCheckpoint {
             checkpoint_id,
@@ -207,6 +227,10 @@ impl StreamPipeline {
         };
 
         let committed = self.coordinator.commit(ckpt)?;
+        self.sink.on_checkpoint_committed(checkpoint_id)?;
+        if let Some(side) = &mut self.side_sink {
+            side.on_checkpoint_committed(checkpoint_id)?;
+        }
         self.stats.checkpoints_completed += 1;
         self.stats.last_checkpoint_id = Some(committed.checkpoint_id);
         Ok(committed)
@@ -227,9 +251,22 @@ impl StreamPipeline {
         let shared_dir = self.coordinator.shared_sst_dir();
         let chk_dir = self.coordinator.checkpoint_dir(ckpt.checkpoint_id);
 
+        if let Some(normalizer) = &mut self.normalizer {
+            let op_meta = ckpt.operators.get(normalizer.id()).ok_or_else(|| {
+                CascadeError::Checkpoint(format!(
+                    "checkpoint {} has no state for operator '{}'",
+                    ckpt.checkpoint_id,
+                    normalizer.id()
+                ))
+            })?;
+            let op_dir = chk_dir.join(normalizer.id());
+            normalizer.restore_state(&shared_dir, &op_dir, op_meta)?;
+        }
+
         if let Some(op_meta) = ckpt.operators.get(self.window_op.id()) {
             let op_dir = chk_dir.join(self.window_op.id());
-            self.window_op.restore_state(&shared_dir, &op_dir, op_meta)?;
+            self.window_op
+                .restore_state(&shared_dir, &op_dir, op_meta)?;
         }
 
         if let Some(sink_bytes) = ckpt.sink_states.get(self.sink.id()) {
@@ -242,30 +279,41 @@ impl StreamPipeline {
             side.restore_from_checkpoint(side_bytes)?;
         }
 
-        // For Unaligned checkpoints, replay captured in-flight records that were NOT yet
-        // covered by source_offsets when the barrier arrived on channel 0.
-        // Because we recorded source_offsets AFTER skewed records were read in trigger_checkpoint,
-        // source_offsets already include them, so we avoid double-applying them here.
-        let _ = &ckpt.in_flight_messages;
+        // Records captured in flight by an unaligned checkpoint are not applied here:
+        // `trigger_checkpoint` stores the source offsets from before it reads them, so the
+        // sources deliver them again.
 
         Ok(Some(ckpt))
     }
 
-    fn snapshot_window_op(&mut self, checkpoint_id: u64) -> Result<OperatorCheckpointMeta> {
+    /// Snapshots the operator and the sinks at the same point of the stream, so that output
+    /// repeated after a restore is exactly the output the sinks forget.
+    fn snapshot_stages(&mut self, checkpoint_id: u64) -> Result<StageSnapshots> {
+        let mut out = StageSnapshots::default();
         let shared_dir = self.coordinator.shared_sst_dir();
-        let op_dir = self
-            .coordinator
-            .checkpoint_dir(checkpoint_id)
-            .join(self.window_op.id());
-        self.window_op
-            .snapshot_state(checkpoint_id, &shared_dir, &op_dir)
+        let chk_dir = self.coordinator.checkpoint_dir(checkpoint_id);
+        let normalizer = self
+            .normalizer
+            .iter_mut()
+            .map(|op| op as &mut dyn StreamOperator);
+        for op in normalizer.chain([&mut self.window_op as &mut dyn StreamOperator]) {
+            let op_dir = chk_dir.join(op.id());
+            let meta = op.snapshot_state(checkpoint_id, &shared_dir, &op_dir)?;
+            out.operators.insert(meta.operator_id.clone(), meta);
+        }
+
+        let sink_state = self.sink.on_checkpoint_barrier(checkpoint_id)?;
+        out.sink_states
+            .insert(self.sink.id().to_string(), sink_state);
+        if let Some(side) = &mut self.side_sink {
+            let side_state = side.on_checkpoint_barrier(checkpoint_id)?;
+            out.side_output_states
+                .insert(side.id().to_string(), side_state);
+        }
+        Ok(out)
     }
 
-    fn run_inner(
-        &mut self,
-        max_records: Option<u64>,
-        flush_eof: bool,
-    ) -> Result<PipelineRunStats> {
+    fn run_inner(&mut self, max_records: Option<u64>, flush_eof: bool) -> Result<PipelineRunStats> {
         let num_inputs = self.sources.len();
         let mut exhausted = vec![false; num_inputs];
         let mut since_last_ckpt = 0usize;
@@ -342,8 +390,15 @@ impl StreamPipeline {
     }
 
     fn process_record_direct(&mut self, input_idx: usize, rec: StreamRecord) -> Result<()> {
-        let out = self.window_op.process_record(input_idx, rec)?;
-        self.write_output(out.records, out.side_outputs)
+        let records = match &mut self.normalizer {
+            Some(normalizer) => normalizer.process_record(input_idx, rec)?.records,
+            None => vec![rec],
+        };
+        for rec in records {
+            let out = self.window_op.process_record(input_idx, rec)?;
+            self.write_output(out.records, out.side_outputs)?;
+        }
+        Ok(())
     }
 
     fn process_watermark_direct(&mut self, input_idx: usize, wm: Watermark) -> Result<()> {

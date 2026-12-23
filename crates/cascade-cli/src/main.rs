@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use cascade_core::{
-    AlignmentMode, CascadeError, ColumnSpec, ColumnType, Result, StreamRecord, TableSchema,
+use cascade_core::durable::replace_and_sync;
+use cascade_core::{AlignmentMode, CascadeError, ColumnSpec, ColumnType, Result, TableSchema};
+use cascade_olap::{
+    Catalog, ParquetStreamSink, QueryEngine, part_files, retain_part_files, write_rows_to_parquet,
 };
-use cascade_olap::{Catalog, ParquetStreamSink, QueryEngine, write_rows_to_parquet};
 use cascade_state::LsmConfig;
 use cascade_stream::{
-    AggSpec, JsonlCdcSource, JsonlSideOutputSink, LateDataConfig, LateEmissionMode, MemorySink,
-    PipelineConfig, StreamPipeline, WindowAggregateOperator, WindowAssigner,
-    inspect_checkpoint_root, summarize_window_rows,
+    AggSpec, CdcNormalizerOperator, JsonlCdcSource, JsonlSideOutputSink, LateDataConfig,
+    LateEmissionMode, MemorySink, PipelineConfig, StreamPipeline, WindowAggregateOperator,
+    WindowAssigner, decode_records, inspect_checkpoint_root, latest_completed_checkpoint,
+    summarize_window_rows,
 };
 
 #[derive(Parser)]
@@ -75,6 +77,10 @@ struct StreamArgs {
     checkpoint_every: usize,
     #[arg(long, default_value = "region")]
     key_field: String,
+    /// Field identifying a row. Needed if updates in the input have no `before` image, or if
+    /// `before` images hold only this field; the previous row is then taken from state.
+    #[arg(long)]
+    primary_key: Option<String>,
     #[arg(long, default_value = "amount")]
     value_field: String,
     #[arg(long, default_value = "ts_ms")]
@@ -91,6 +97,8 @@ enum Commands {
         mode: CliAlignmentMode,
     },
     /// Stream a JSONL CDC file through watermarked windows into Parquet files.
+    ///
+    /// Running the same command again resumes from the latest checkpoint.
     Stream(Box<StreamArgs>),
     /// Execute a vectorized SQL query against one or more Parquet tables.
     Query {
@@ -132,6 +140,7 @@ fn run() -> Result<()> {
                 checkpoint_mode,
                 checkpoint_every,
                 key_field,
+                primary_key,
                 value_field,
                 ts_field,
             } = *args;
@@ -142,8 +151,41 @@ fn run() -> Result<()> {
                 }
                 CliWindowKind::Session => WindowAssigner::session(window_size_ms),
             };
-            let source = JsonlCdcSource::open("src-0", &input, &key_field, &ts_field)?;
+            let source = JsonlCdcSource::open_with_primary_key(
+                "src-0",
+                &input,
+                &key_field,
+                &ts_field,
+                primary_key.as_deref(),
+            )?;
+            if primary_key.is_none() && source.has_update_without_before() {
+                return Err(CascadeError::Stream(format!(
+                    "{} has updates without a 'before' image; name the field that identifies \
+                     a row with --primary-key",
+                    input.display()
+                )));
+            }
+            let job = serde_json::json!({
+                "input": input.canonicalize()?,
+                "output_parquet": std::path::absolute(&output_parquet)?,
+                "late_output": late_output.as_ref().map(std::path::absolute).transpose()?,
+                "window": assigner,
+                "allowed_lateness_ms": allowed_lateness_ms,
+                "key_field": key_field,
+                "primary_key": primary_key,
+                "value_field": value_field,
+                "ts_field": ts_field,
+            });
+            prepare_stream_job(&checkpoint_dir, &input, &output_parquet, job)?;
+            // Working state only: a checkpoint brings its own copy, and a run without one
+            // starts from empty state.
             let state_dir = checkpoint_dir.join("_operator_state");
+            let normalizer_dir = checkpoint_dir.join("_normalizer_state");
+            for dir in [&state_dir, &normalizer_dir] {
+                if dir.exists() {
+                    fs::remove_dir_all(dir)?;
+                }
+            }
             let op = WindowAggregateOperator::new(
                 "window_agg",
                 &state_dir,
@@ -167,8 +209,10 @@ fn run() -> Result<()> {
 
             let schema = window_output_schema(&key_field);
             let sink = ParquetStreamSink::new("parquet_sink", &output_parquet, schema, 256)?;
-            let side_sink: Option<Box<dyn cascade_stream::StreamSink>> = late_output
-                .map(|p| Box::new(JsonlSideOutputSink::new("late_sink", p)) as Box<dyn cascade_stream::StreamSink>);
+            let side_sink: Option<Box<dyn cascade_stream::StreamSink>> = late_output.map(|p| {
+                Box::new(JsonlSideOutputSink::new("late_sink", p))
+                    as Box<dyn cascade_stream::StreamSink>
+            });
 
             let cfg = PipelineConfig {
                 checkpoint_mode: checkpoint_mode.into(),
@@ -185,6 +229,20 @@ fn run() -> Result<()> {
                 side_sink,
                 &checkpoint_dir,
             )?;
+            if let Some(pk) = primary_key {
+                pipe = pipe.with_normalizer(CdcNormalizerOperator::new(
+                    "cdc_normalizer",
+                    &normalizer_dir,
+                    LsmConfig::default(),
+                    pk,
+                )?);
+            }
+            if let Some(ckpt) = pipe.restore_from_latest_checkpoint()? {
+                println!(
+                    "Resuming from chk-{:06} at offsets {:?}",
+                    ckpt.checkpoint_id, ckpt.source_offsets
+                );
+            }
             let stats = pipe.run_until_eof()?;
             println!(
                 "Stream complete: ingested={}, emitted={}, late_side_output={}, watermarks={}, checkpoints={}",
@@ -200,9 +258,7 @@ fn run() -> Result<()> {
             let mut catalog = Catalog::new();
             for spec in tables {
                 let (name, path) = spec.split_once('=').ok_or_else(|| {
-                    CascadeError::QueryExec(format!(
-                        "invalid --table '{spec}', expected name=path"
-                    ))
+                    CascadeError::QueryExec(format!("invalid --table '{spec}', expected name=path"))
                 })?;
                 catalog.register_path(name, path)?;
             }
@@ -221,7 +277,10 @@ fn run() -> Result<()> {
                 "Shared SSTable pool: {} files ({} bytes)",
                 report.shared_sst_count, report.shared_sst_bytes
             );
-            println!("Retained checkpoints: {}", report.retained_checkpoints.len());
+            println!(
+                "Retained checkpoints: {}",
+                report.retained_checkpoints.len()
+            );
             for ckpt in &report.retained_checkpoints {
                 println!(
                     "  chk-{:06} | mode={:?} | shared_ssts={} | newly_uploaded={} | bytes={} | offsets={:?}",
@@ -236,6 +295,58 @@ fn run() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Checks that `checkpoint_dir` and `output_dir` belong to this job, and removes output that
+/// an earlier run left without any checkpoint to resume from.
+fn prepare_stream_job(
+    checkpoint_dir: &Path,
+    input: &Path,
+    output_dir: &Path,
+    mut job: serde_json::Value,
+) -> Result<()> {
+    let job_path = checkpoint_dir.join("_stream_job.json");
+    let data = fs::read(input)?;
+    let has_checkpoint = latest_completed_checkpoint(checkpoint_dir)?.is_some();
+
+    if job_path.exists() {
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&job_path)?)?;
+        if let Some(fields) = job.as_object() {
+            for (name, value) in fields {
+                if saved.get(name) != Some(value) {
+                    return Err(CascadeError::Checkpoint(format!(
+                        "{} belongs to a job with a different {name} ({} instead of {value}); \
+                         use a new checkpoint directory and a new output directory",
+                        checkpoint_dir.display(),
+                        saved.get(name).unwrap_or(&serde_json::Value::Null),
+                    )));
+                }
+            }
+        }
+        // Checkpoints store positions in the input, so it may only have grown.
+        let saved_len = saved.get("input_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let saved_crc = saved.get("input_crc32").and_then(|v| v.as_u64());
+        if data.get(..saved_len).map(|d| u64::from(crc32fast::hash(d))) != saved_crc {
+            return Err(CascadeError::Checkpoint(format!(
+                "the input {} was changed since the last run, and can only be appended to; \
+                 use a new checkpoint directory and a new output directory",
+                input.display()
+            )));
+        }
+        if !has_checkpoint {
+            retain_part_files(output_dir, &[])?;
+        }
+    } else if !has_checkpoint && !part_files(output_dir)?.is_empty() {
+        return Err(CascadeError::Checkpoint(format!(
+            "{} contains part files of another run; delete them or use a new output directory",
+            output_dir.display()
+        )));
+    }
+
+    job["input_len"] = data.len().into();
+    job["input_crc32"] = crc32fast::hash(&data).into();
+    fs::create_dir_all(checkpoint_dir)?;
+    replace_and_sync(&job_path, &serde_json::to_vec_pretty(&job)?)
 }
 
 fn window_output_schema(key_field: &str) -> TableSchema {
@@ -362,8 +473,7 @@ fn run_demo(work_dir: Option<PathBuf>, mode: AlignmentMode) -> Result<()> {
     )?;
     ref_pipe.run_until_eof()?;
     let (_, mut ref_sink, _) = ref_pipe.into_parts();
-    let ref_records: Vec<StreamRecord> =
-        serde_json::from_slice(&ref_sink.on_checkpoint_barrier(999)?)?;
+    let ref_records = decode_records(&ref_sink.on_checkpoint_barrier(999)?)?;
     let ref_summary = summarize_window_rows(&ref_records);
 
     // 2. Live run with simulated mid-stream crash after checkpoint.
@@ -439,8 +549,7 @@ fn run_demo(work_dir: Option<PathBuf>, mode: AlignmentMode) -> Result<()> {
     }
     rec_pipe.run_until_eof()?;
     let (win_op, mut rec_sink, _) = rec_pipe.into_parts();
-    let rec_records: Vec<StreamRecord> =
-        serde_json::from_slice(&rec_sink.on_checkpoint_barrier(999)?)?;
+    let rec_records = decode_records(&rec_sink.on_checkpoint_barrier(999)?)?;
     let rec_summary = summarize_window_rows(&rec_records);
 
     if rec_summary != ref_summary {
@@ -463,8 +572,14 @@ fn run_demo(work_dir: Option<PathBuf>, mode: AlignmentMode) -> Result<()> {
     let mut parquet_rows = Vec::with_capacity(rec_records.len());
     for rec in &rec_records {
         let mut row = rec.payload.clone();
-        row.insert("cdc_op", cascade_core::Scalar::Utf8(rec.op.as_tag().to_string()));
-        row.insert("is_late_update", cascade_core::Scalar::Bool(rec.is_late_update));
+        row.insert(
+            "cdc_op",
+            cascade_core::Scalar::Utf8(rec.op.as_tag().to_string()),
+        );
+        row.insert(
+            "is_late_update",
+            cascade_core::Scalar::Bool(rec.is_late_update),
+        );
         parquet_rows.push(row);
     }
     let parquet_path = parquet_dir.join("windowed_revenue.parquet");

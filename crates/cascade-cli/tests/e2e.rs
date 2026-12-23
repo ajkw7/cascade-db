@@ -1,14 +1,13 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use cascade_core::{
-    AlignmentMode, ColumnSpec, ColumnType, Result, Row, Scalar, StreamRecord, TableSchema,
-};
+use cascade_core::{AlignmentMode, ColumnSpec, ColumnType, Result, Row, Scalar, TableSchema};
 use cascade_olap::{Catalog, QueryEngine, write_rows_to_parquet};
 use cascade_state::LsmConfig;
 use cascade_stream::{
     AggSpec, JsonlCdcSource, JsonlSideOutputSink, LateDataConfig, LateEmissionMode, MemorySink,
-    PipelineConfig, StreamPipeline, WindowAggregateOperator, WindowAssigner, summarize_window_rows,
+    PipelineConfig, StreamPipeline, WindowAggregateOperator, WindowAssigner, decode_records,
+    summarize_window_rows,
 };
 use tempfile::TempDir;
 
@@ -49,10 +48,7 @@ fn end_to_end_cdc_stream_checkpoint_recovery_to_olap_sql() -> Result<()> {
         side_output_tag: Some("late_events".to_string()),
         emission_mode: LateEmissionMode::AccumulatingAndRetracting,
     };
-    let agg_specs = vec![
-        AggSpec::count("cnt"),
-        AggSpec::sum("revenue", "amount"),
-    ];
+    let agg_specs = vec![AggSpec::count("cnt"), AggSpec::sum("revenue", "amount")];
 
     {
         let op = WindowAggregateOperator::new(
@@ -67,7 +63,9 @@ fn end_to_end_cdc_stream_checkpoint_recovery_to_olap_sql() -> Result<()> {
         )?;
         let mut pipe = StreamPipeline::new(
             cfg.clone(),
-            vec![Box::new(JsonlCdcSource::open("s0", &cdc_path, "region", "ts_ms")?)],
+            vec![Box::new(JsonlCdcSource::open(
+                "s0", &cdc_path, "region", "ts_ms",
+            )?)],
             op,
             Box::new(MemorySink::new("sink")),
             Some(Box::new(JsonlSideOutputSink::new("late", &late_path))),
@@ -90,7 +88,9 @@ fn end_to_end_cdc_stream_checkpoint_recovery_to_olap_sql() -> Result<()> {
     )?;
     let mut rec_pipe = StreamPipeline::new(
         cfg,
-        vec![Box::new(JsonlCdcSource::open("s0", &cdc_path, "region", "ts_ms")?)],
+        vec![Box::new(JsonlCdcSource::open(
+            "s0", &cdc_path, "region", "ts_ms",
+        )?)],
         rec_op,
         Box::new(MemorySink::new("sink")),
         Some(Box::new(JsonlSideOutputSink::new("late", &late_path))),
@@ -101,7 +101,7 @@ fn end_to_end_cdc_stream_checkpoint_recovery_to_olap_sql() -> Result<()> {
     let (win_op, mut sink, _) = rec_pipe.into_parts();
     assert_eq!(win_op.metrics().late_events_side_output, 1);
 
-    let recs: Vec<StreamRecord> = serde_json::from_slice(&sink.on_checkpoint_barrier(999)?)?;
+    let recs = decode_records(&sink.on_checkpoint_barrier(999)?)?;
     let summary = summarize_window_rows(&recs);
 
     let fact_schema = TableSchema::new(vec![

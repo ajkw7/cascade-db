@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{
-    Array, ArrayRef, Float64Builder, Int64Builder, UInt32Array,
+use arrow::array::{Array, ArrayRef, BooleanArray, Float64Builder, Int64Builder, UInt32Array};
+use arrow::compute::{
+    SortColumn, SortOptions, cast, concat_batches, filter_record_batch, lexsort_to_indices, take,
 };
-use arrow::compute::{SortColumn, SortOptions, concat_batches, filter_record_batch, lexsort_to_indices, take};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
@@ -17,7 +17,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use cascade_core::{CascadeError, OrderedF64, Result, Scalar, extract_scalar};
 
-use crate::expr::{Expr, SqlAggFunc, eval_expr, eval_predicate, resolve_column};
+use crate::catalog::engine_type;
+use crate::expr::{
+    Expr, SqlAggFunc, canonical_floats, cast_checked, coerce_pair, eval_expr, eval_predicate,
+};
 use crate::pruning::can_prune_row_group;
 
 /// Default vectorized Arrow batch size (DuckDB-style 2048-row vectors).
@@ -119,11 +122,42 @@ impl ParquetScanExec {
                         Some(a) => format!("{a}.{}", f.name()),
                         None => f.name().clone(),
                     };
-                    Field::new(name, f.data_type().clone(), f.is_nullable())
+                    // The schema is the first file's; others may contain NULLs regardless.
+                    let nullable = f.is_nullable() || self.paths.len() > 1;
+                    Field::new(name, f.data_type().clone(), nullable)
                 })
             })
             .collect();
         Arc::new(Schema::new(fields))
+    }
+
+    /// Finds the projected columns by name in the file at `path`, whose columns may be in
+    /// another order than those of the first file.
+    fn columns_in_file(&self, path: &Path, file_schema: &Schema) -> Result<Vec<usize>> {
+        let error = |msg: String| {
+            CascadeError::QueryExec(format!(
+                "table '{}': {msg} in '{}'",
+                self.table_name,
+                path.display()
+            ))
+        };
+        let fields = self.projection.iter().map(|&i| self.full_schema.field(i));
+        fields
+            .map(|field| {
+                let name = field.name();
+                let idx = file_schema
+                    .index_of(name)
+                    .map_err(|_| error(format!("column '{name}' is missing")))?;
+                let found = file_schema.field(idx).data_type();
+                if engine_type(found) != engine_type(field.data_type()) {
+                    return Err(error(format!(
+                        "column '{name}' is {found:?} instead of {:?}",
+                        field.data_type()
+                    )));
+                }
+                Ok(idx)
+            })
+            .collect()
     }
 
     fn detail(&self) -> String {
@@ -164,6 +198,7 @@ impl PhysicalPlan for ParquetScanExec {
         for path in &self.paths {
             let file = File::open(path)?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+            let columns = self.columns_in_file(path, builder.schema())?;
             let metadata = builder.metadata().clone();
             let total_rgs = metadata.num_row_groups();
             metrics.row_groups_total += total_rgs;
@@ -182,7 +217,14 @@ impl PhysicalPlan for ParquetScanExec {
                 continue;
             }
 
-            let mask = ProjectionMask::roots(builder.parquet_schema(), self.projection.clone());
+            let mask = ProjectionMask::roots(builder.parquet_schema(), columns.clone());
+            // The reader returns the selected columns in file order.
+            let mut file_order = columns.clone();
+            file_order.sort_unstable();
+            let positions: Vec<usize> = columns
+                .iter()
+                .filter_map(|c| file_order.binary_search(c).ok())
+                .collect();
             let reader = builder
                 .with_projection(mask)
                 .with_row_groups(keep_rgs)
@@ -191,7 +233,12 @@ impl PhysicalPlan for ParquetScanExec {
 
             for batch_res in reader {
                 let batch = batch_res?;
-                let renamed = RecordBatch::try_new(out_schema.clone(), batch.columns().to_vec())?;
+                let cols = positions
+                    .iter()
+                    .zip(out_schema.fields())
+                    .map(|(&i, f)| Ok(cast(batch.column(i), f.data_type())?))
+                    .collect::<Result<_>>()?;
+                let renamed = RecordBatch::try_new(out_schema.clone(), cols)?;
                 metrics.rows_in += renamed.num_rows();
                 metrics.rows_out += renamed.num_rows();
                 metrics.batches_out += 1;
@@ -283,6 +330,71 @@ impl PhysicalPlan for MemoryScanExec {
                 metrics,
                 children: Vec::new(),
             },
+        })
+    }
+}
+
+/// Gives the rows of a subquery in `FROM` the column names that the query around it uses.
+#[derive(Debug)]
+pub struct DerivedTableExec {
+    pub input: Box<dyn PhysicalPlan>,
+    pub name: String,
+    /// Indices of the columns of `input` to keep.
+    pub projection: Vec<usize>,
+    /// The columns that are kept, under their new names.
+    pub schema: SchemaRef,
+}
+
+impl DerivedTableExec {
+    fn node(&self, metrics: ExecutionMetrics, input: PlanMetricsNode) -> PlanMetricsNode {
+        let cols: Vec<&str> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        PlanMetricsNode {
+            operator: "DerivedTableExec".to_string(),
+            detail: format!("table={}, projection=[{}]", self.name, cols.join(", ")),
+            metrics,
+            children: vec![input],
+        }
+    }
+}
+
+impl PhysicalPlan for DerivedTableExec {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn explain(&self) -> PlanMetricsNode {
+        self.node(ExecutionMetrics::default(), self.input.explain())
+    }
+
+    fn execute(&self) -> Result<ExecutionResult> {
+        let child = self.input.execute()?;
+        let start = Instant::now();
+        let mut metrics = ExecutionMetrics::default();
+        let mut out = Vec::with_capacity(child.batches.len());
+
+        for batch in child.batches {
+            let cols = self
+                .projection
+                .iter()
+                .zip(self.schema.fields())
+                .map(|(&i, f)| cast_checked(batch.column(i), f.data_type()))
+                .collect::<Result<_>>()?;
+            let renamed = RecordBatch::try_new(self.schema.clone(), cols)?;
+            metrics.rows_in += batch.num_rows();
+            metrics.rows_out += renamed.num_rows();
+            metrics.batches_out += 1;
+            out.push(renamed);
+        }
+
+        metrics.elapsed_micros = start.elapsed().as_micros();
+        Ok(ExecutionResult {
+            batches: out,
+            plan_node: self.node(metrics, child.plan_node),
         })
     }
 }
@@ -409,15 +521,68 @@ impl PhysicalPlan for ProjectionExec {
 #[derive(Clone, Debug)]
 pub struct PhysicalAggExpr {
     pub func: SqlAggFunc,
+    /// Whether equal values of `arg` count only once.
+    pub distinct: bool,
     pub arg: Option<Expr>,
     pub output_name: String,
+}
+
+/// One aggregate of one group.
+#[derive(Clone, Debug)]
+struct GroupAgg {
+    /// The values so far, for a `DISTINCT` aggregate.
+    seen: Option<HashSet<Scalar>>,
+    state: GroupAggState,
+}
+
+impl GroupAgg {
+    fn new(agg: &PhysicalAggExpr) -> Self {
+        Self {
+            seen: agg.distinct.then(HashSet::new),
+            state: GroupAggState::new(agg.func),
+        }
+    }
+
+    fn update(&mut self, value: Option<&Scalar>) {
+        if let (Some(seen), Some(v)) = (&mut self.seen, value)
+            && !seen.insert(v.clone())
+        {
+            return;
+        }
+        self.state.update(value);
+    }
+}
+
+/// A sum that is exact for integers. Their total cannot overflow for any possible row count.
+#[derive(Clone, Copy, Debug, Default)]
+struct NumberSum {
+    ints: i128,
+    floats: f64,
+}
+
+impl NumberSum {
+    /// Adds `value`, unless it is not a number.
+    fn add(&mut self, value: &Scalar) -> bool {
+        match value {
+            Scalar::Int64(v) | Scalar::TimestampMs(v) => self.ints += i128::from(*v),
+            other => match other.as_f64() {
+                Some(v) => self.floats += v,
+                None => return false,
+            },
+        }
+        true
+    }
+
+    fn total(self) -> f64 {
+        self.ints as f64 + self.floats
+    }
 }
 
 #[derive(Clone, Debug)]
 enum GroupAggState {
     Count(i64),
-    Sum { sum: f64, count: i64 },
-    Avg { sum: f64, count: i64 },
+    Sum { sum: NumberSum, count: i64 },
+    Avg { sum: NumberSum, count: i64 },
     Min(Option<Scalar>),
     Max(Option<Scalar>),
 }
@@ -426,8 +591,14 @@ impl GroupAggState {
     fn new(func: SqlAggFunc) -> Self {
         match func {
             SqlAggFunc::Count => Self::Count(0),
-            SqlAggFunc::Sum => Self::Sum { sum: 0.0, count: 0 },
-            SqlAggFunc::Avg => Self::Avg { sum: 0.0, count: 0 },
+            SqlAggFunc::Sum => Self::Sum {
+                sum: NumberSum::default(),
+                count: 0,
+            },
+            SqlAggFunc::Avg => Self::Avg {
+                sum: NumberSum::default(),
+                count: 0,
+            },
             SqlAggFunc::Min => Self::Min(None),
             SqlAggFunc::Max => Self::Max(None),
         }
@@ -445,8 +616,7 @@ impl GroupAggState {
                 }
             }
             Self::Sum { sum, count } | Self::Avg { sum, count } => {
-                if let Some(v) = value.and_then(Scalar::as_f64) {
-                    *sum += v;
+                if value.is_some_and(|v| sum.add(v)) {
                     *count += 1;
                 }
             }
@@ -487,7 +657,7 @@ impl PhysicalPlan for HashAggregateExec {
         let in_schema = self.input.schema();
         let mut fields = Vec::new();
         for g in &self.group_by {
-            let dt = infer_expr_type(g, &in_schema).unwrap_or(DataType::Utf8);
+            let dt = infer_expr_type(g, &in_schema).map_or(DataType::Utf8, rebuilt_type);
             fields.push(Field::new(g.to_string(), dt, true));
         }
         for agg in &self.aggregates {
@@ -498,7 +668,7 @@ impl PhysicalPlan for HashAggregateExec {
                     .arg
                     .as_ref()
                     .and_then(|e| infer_expr_type(e, &in_schema))
-                    .unwrap_or(DataType::Float64),
+                    .map_or(DataType::Float64, rebuilt_type),
             };
             fields.push(Field::new(&agg.output_name, dt, true));
         }
@@ -527,19 +697,14 @@ impl PhysicalPlan for HashAggregateExec {
 
         let mut group_map: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut group_keys_scalars: Vec<Vec<Scalar>> = Vec::new();
-        let mut states: Vec<Vec<GroupAggState>> = Vec::new();
+        let mut states: Vec<Vec<GroupAgg>> = Vec::new();
         let mut group_types: Vec<DataType> = Vec::new();
         let mut agg_arg_types: Vec<Option<DataType>> = vec![None; self.aggregates.len()];
 
         // Handle global aggregation (0 group-by keys) even on empty input.
         if self.group_by.is_empty() && child.batches.is_empty() {
             group_keys_scalars.push(Vec::new());
-            states.push(
-                self.aggregates
-                    .iter()
-                    .map(|a| GroupAggState::new(a.func))
-                    .collect(),
-            );
+            states.push(self.aggregates.iter().map(GroupAgg::new).collect());
         }
 
         for batch in &child.batches {
@@ -553,10 +718,7 @@ impl PhysicalPlan for HashAggregateExec {
                 .collect::<Result<Vec<_>>>()?;
 
             if group_types.is_empty() {
-                group_types = group_arrays
-                    .iter()
-                    .map(|a| a.data_type().clone())
-                    .collect();
+                group_types = group_arrays.iter().map(|a| a.data_type().clone()).collect();
             }
 
             let agg_arrays: Vec<Option<ArrayRef>> = self
@@ -578,12 +740,7 @@ impl PhysicalPlan for HashAggregateExec {
             if self.group_by.is_empty() {
                 if states.is_empty() {
                     group_keys_scalars.push(Vec::new());
-                    states.push(
-                        self.aggregates
-                            .iter()
-                            .map(|a| GroupAggState::new(a.func))
-                            .collect(),
-                    );
+                    states.push(self.aggregates.iter().map(GroupAgg::new).collect());
                 }
                 let st = &mut states[0];
                 for row_idx in 0..num_rows {
@@ -605,7 +762,8 @@ impl PhysicalPlan for HashAggregateExec {
                 .map(|a| SortField::new(a.data_type().clone()))
                 .collect();
             let converter = RowConverter::new(sort_fields)?;
-            let encoded = converter.convert_columns(&group_arrays)?;
+            let keys: Vec<ArrayRef> = group_arrays.iter().map(canonical_floats).collect();
+            let encoded = converter.convert_columns(&keys)?;
 
             for row_idx in 0..num_rows {
                 let key_bytes = encoded.row(row_idx).as_ref().to_vec();
@@ -619,12 +777,7 @@ impl PhysicalPlan for HashAggregateExec {
                             k_scalars.push(extract_scalar(arr.as_ref(), row_idx)?);
                         }
                         group_keys_scalars.push(k_scalars);
-                        states.push(
-                            self.aggregates
-                                .iter()
-                                .map(|a| GroupAggState::new(a.func))
-                                .collect(),
-                        );
+                        states.push(self.aggregates.iter().map(GroupAgg::new).collect());
                         id
                     }
                 };
@@ -642,21 +795,34 @@ impl PhysicalPlan for HashAggregateExec {
             }
         }
 
+        // Without any input, the types are known from the schema only.
+        let schema = self.schema();
+        let agg_type = |a_idx: usize| {
+            let from_schema = || {
+                schema
+                    .field(self.group_by.len() + a_idx)
+                    .data_type()
+                    .clone()
+            };
+            agg_arg_types[a_idx].clone().unwrap_or_else(from_schema)
+        };
+
         let num_groups = states.len();
         let mut fields = Vec::new();
         let mut columns: Vec<ArrayRef> = Vec::new();
 
         for (g_idx, g_expr) in self.group_by.iter().enumerate() {
-            let dt = group_types
-                .get(g_idx)
-                .cloned()
-                .unwrap_or(DataType::Utf8);
+            let dt = group_types.get(g_idx).cloned().unwrap_or(DataType::Utf8);
             let scalars: Vec<Scalar> = group_keys_scalars
                 .iter()
                 .map(|ks| ks.get(g_idx).cloned().unwrap_or(Scalar::Null))
                 .collect();
             let arr = scalars_to_array(&scalars, &dt)?;
-            fields.push(Field::new(g_expr.to_string(), arr.data_type().clone(), true));
+            fields.push(Field::new(
+                g_expr.to_string(),
+                arr.data_type().clone(),
+                true,
+            ));
             columns.push(arr);
         }
 
@@ -665,7 +831,7 @@ impl PhysicalPlan for HashAggregateExec {
                 SqlAggFunc::Count => {
                     let mut b = Int64Builder::with_capacity(num_groups);
                     for st in &states {
-                        if let GroupAggState::Count(c) = st[a_idx] {
+                        if let GroupAggState::Count(c) = st[a_idx].state {
                             b.append_value(c);
                         } else {
                             b.append_null();
@@ -676,8 +842,10 @@ impl PhysicalPlan for HashAggregateExec {
                 SqlAggFunc::Sum => {
                     let mut b = Float64Builder::with_capacity(num_groups);
                     for st in &states {
-                        match st[a_idx] {
-                            GroupAggState::Sum { sum, count } if count > 0 => b.append_value(sum),
+                        match st[a_idx].state {
+                            GroupAggState::Sum { sum, count } if count > 0 => {
+                                b.append_value(sum.total());
+                            }
                             _ => b.append_null(),
                         }
                     }
@@ -686,9 +854,9 @@ impl PhysicalPlan for HashAggregateExec {
                 SqlAggFunc::Avg => {
                     let mut b = Float64Builder::with_capacity(num_groups);
                     for st in &states {
-                        match st[a_idx] {
+                        match st[a_idx].state {
                             GroupAggState::Avg { sum, count } if count > 0 => {
-                                b.append_value(sum / count as f64);
+                                b.append_value(sum.total() / count as f64);
                             }
                             _ => b.append_null(),
                         }
@@ -696,12 +864,10 @@ impl PhysicalPlan for HashAggregateExec {
                     Arc::new(b.finish())
                 }
                 SqlAggFunc::Min => {
-                    let dt = agg_arg_types[a_idx]
-                        .clone()
-                        .unwrap_or(DataType::Float64);
+                    let dt = agg_type(a_idx);
                     let scalars: Vec<Scalar> = states
                         .iter()
-                        .map(|st| match &st[a_idx] {
+                        .map(|st| match &st[a_idx].state {
                             GroupAggState::Min(Some(v)) => v.clone(),
                             _ => Scalar::Null,
                         })
@@ -709,12 +875,10 @@ impl PhysicalPlan for HashAggregateExec {
                     scalars_to_array(&scalars, &dt)?
                 }
                 SqlAggFunc::Max => {
-                    let dt = agg_arg_types[a_idx]
-                        .clone()
-                        .unwrap_or(DataType::Float64);
+                    let dt = agg_type(a_idx);
                     let scalars: Vec<Scalar> = states
                         .iter()
-                        .map(|st| match &st[a_idx] {
+                        .map(|st| match &st[a_idx].state {
                             GroupAggState::Max(Some(v)) => v.clone(),
                             _ => Scalar::Null,
                         })
@@ -760,6 +924,20 @@ impl PhysicalPlan for HashAggregateExec {
 pub enum JoinType {
     Inner,
     Left,
+    Right,
+    Full,
+}
+
+impl JoinType {
+    /// Whether left rows without a match are kept, with NULLs for the right columns.
+    fn keeps_left(self) -> bool {
+        matches!(self, Self::Left | Self::Full)
+    }
+
+    /// Whether right rows without a match are kept, with NULLs for the left columns.
+    fn keeps_right(self) -> bool {
+        matches!(self, Self::Right | Self::Full)
+    }
 }
 
 /// Vectorized equi-join using `arrow::row::RowConverter` hash table on the build side.
@@ -779,10 +957,13 @@ impl PhysicalPlan for HashJoinExec {
             .schema()
             .fields()
             .iter()
-            .map(|f| f.as_ref().clone())
+            .map(|f| {
+                let nullable = self.join_type.keeps_right() || f.is_nullable();
+                Field::new(f.name(), f.data_type().clone(), nullable)
+            })
             .collect();
         for f in self.right.schema().fields() {
-            let nullable = matches!(self.join_type, JoinType::Left) || f.is_nullable();
+            let nullable = self.join_type.keeps_left() || f.is_nullable();
             fields.push(Field::new(f.name(), f.data_type().clone(), nullable));
         }
         Arc::new(Schema::new(fields))
@@ -823,7 +1004,7 @@ impl PhysicalPlan for HashJoinExec {
         metrics.rows_in = left_batch.num_rows() + right_batch.num_rows();
 
         let out_schema = self.schema();
-        if left_batch.num_rows() == 0 {
+        if left_batch.num_rows() == 0 && !self.join_type.keeps_right() {
             metrics.elapsed_micros = start.elapsed().as_micros();
             return Ok(ExecutionResult {
                 batches: Vec::new(),
@@ -841,6 +1022,8 @@ impl PhysicalPlan for HashJoinExec {
 
         let r_key_arr = eval_expr(&self.right_key, &right_batch)?;
         let l_key_arr = eval_expr(&self.left_key, &left_batch)?;
+        // Equal numbers and timestamps of different types must match.
+        let (l_key_arr, r_key_arr) = coerce_pair(&l_key_arr, &r_key_arr)?;
 
         let mut build_map: HashMap<Scalar, Vec<u32>> = HashMap::new();
         for r_idx in 0..right_batch.num_rows() {
@@ -850,19 +1033,29 @@ impl PhysicalPlan for HashJoinExec {
             }
         }
 
-        let mut left_indices: Vec<u32> = Vec::new();
+        let mut left_indices: Vec<Option<u32>> = Vec::new();
         let mut right_indices: Vec<Option<u32>> = Vec::new();
+        let mut right_matched = vec![false; right_batch.num_rows()];
 
         for l_idx in 0..left_batch.num_rows() {
             let k = extract_scalar(l_key_arr.as_ref(), l_idx)?;
             if let Some(matches) = build_map.get(&k) {
                 for &r_idx in matches {
-                    left_indices.push(l_idx as u32);
+                    left_indices.push(Some(l_idx as u32));
                     right_indices.push(Some(r_idx));
+                    right_matched[r_idx as usize] = true;
                 }
-            } else if self.join_type == JoinType::Left {
-                left_indices.push(l_idx as u32);
+            } else if self.join_type.keeps_left() {
+                left_indices.push(Some(l_idx as u32));
                 right_indices.push(None);
+            }
+        }
+        if self.join_type.keeps_right() {
+            for (r_idx, matched) in right_matched.into_iter().enumerate() {
+                if !matched {
+                    left_indices.push(None);
+                    right_indices.push(Some(r_idx as u32));
+                }
             }
         }
 
@@ -925,13 +1118,7 @@ impl PhysicalPlan for SortExec {
         let desc: Vec<String> = self
             .keys
             .iter()
-            .map(|k| {
-                format!(
-                    "{} {}",
-                    k.expr,
-                    if k.descending { "DESC" } else { "ASC" }
-                )
-            })
+            .map(|k| format!("{} {}", k.expr, if k.descending { "DESC" } else { "ASC" }))
             .collect();
         PlanMetricsNode {
             operator: "SortExec".to_string(),
@@ -967,7 +1154,7 @@ impl PhysicalPlan for SortExec {
             .keys
             .iter()
             .map(|k| {
-                let values = eval_expr(&k.expr, &combined)?;
+                let values = canonical_floats(&eval_expr(&k.expr, &combined)?);
                 Ok(SortColumn {
                     values,
                     options: Some(SortOptions {
@@ -992,19 +1179,130 @@ impl PhysicalPlan for SortExec {
         let desc: Vec<String> = self
             .keys
             .iter()
-            .map(|k| {
-                format!(
-                    "{} {}",
-                    k.expr,
-                    if k.descending { "DESC" } else { "ASC" }
-                )
-            })
+            .map(|k| format!("{} {}", k.expr, if k.descending { "DESC" } else { "ASC" }))
             .collect();
         Ok(ExecutionResult {
             batches: vec![sorted],
             plan_node: PlanMetricsNode {
                 operator: "SortExec".to_string(),
                 detail: desc.join(", "),
+                metrics,
+                children: vec![child.plan_node],
+            },
+        })
+    }
+}
+
+/// Removes repeated rows, keeping the first of each. NULLs count as equal, as in `GROUP BY`.
+#[derive(Debug)]
+pub struct DistinctExec {
+    pub input: Box<dyn PhysicalPlan>,
+}
+
+impl PhysicalPlan for DistinctExec {
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
+    }
+
+    fn explain(&self) -> PlanMetricsNode {
+        PlanMetricsNode {
+            operator: "DistinctExec".to_string(),
+            detail: String::new(),
+            metrics: ExecutionMetrics::default(),
+            children: vec![self.input.explain()],
+        }
+    }
+
+    fn execute(&self) -> Result<ExecutionResult> {
+        let child = self.input.execute()?;
+        let start = Instant::now();
+        let mut metrics = ExecutionMetrics::default();
+        let mut out = Vec::new();
+
+        if let Some(first) = child.batches.first() {
+            let columns = first.columns().iter();
+            let converter = RowConverter::new(
+                columns
+                    .map(|c| SortField::new(c.data_type().clone()))
+                    .collect(),
+            )?;
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            for batch in &child.batches {
+                metrics.rows_in += batch.num_rows();
+                let keys: Vec<ArrayRef> = batch.columns().iter().map(canonical_floats).collect();
+                let rows = converter.convert_columns(&keys)?;
+                let is_new: BooleanArray = rows
+                    .iter()
+                    .map(|r| Some(seen.insert(r.as_ref().to_vec())))
+                    .collect();
+                let kept = filter_record_batch(batch, &is_new)?;
+                if kept.num_rows() > 0 {
+                    metrics.rows_out += kept.num_rows();
+                    metrics.batches_out += 1;
+                    out.push(kept);
+                }
+            }
+        }
+
+        metrics.elapsed_micros = start.elapsed().as_micros();
+        Ok(ExecutionResult {
+            batches: out,
+            plan_node: PlanMetricsNode {
+                operator: "DistinctExec".to_string(),
+                detail: String::new(),
+                metrics,
+                children: vec![child.plan_node],
+            },
+        })
+    }
+}
+
+/// Skips the first `offset` rows.
+#[derive(Debug)]
+pub struct OffsetExec {
+    pub input: Box<dyn PhysicalPlan>,
+    pub offset: usize,
+}
+
+impl PhysicalPlan for OffsetExec {
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
+    }
+
+    fn explain(&self) -> PlanMetricsNode {
+        PlanMetricsNode {
+            operator: "OffsetExec".to_string(),
+            detail: format!("offset={}", self.offset),
+            metrics: ExecutionMetrics::default(),
+            children: vec![self.input.explain()],
+        }
+    }
+
+    fn execute(&self) -> Result<ExecutionResult> {
+        let child = self.input.execute()?;
+        let start = Instant::now();
+        let mut metrics = ExecutionMetrics::default();
+        let mut to_skip = self.offset;
+        let mut out = Vec::new();
+
+        for batch in child.batches {
+            metrics.rows_in += batch.num_rows();
+            let skipped = to_skip.min(batch.num_rows());
+            to_skip -= skipped;
+            if skipped < batch.num_rows() {
+                let kept = batch.slice(skipped, batch.num_rows() - skipped);
+                metrics.rows_out += kept.num_rows();
+                metrics.batches_out += 1;
+                out.push(kept);
+            }
+        }
+
+        metrics.elapsed_micros = start.elapsed().as_micros();
+        Ok(ExecutionResult {
+            batches: out,
+            plan_node: PlanMetricsNode {
+                operator: "OffsetExec".to_string(),
+                detail: format!("offset={}", self.offset),
                 metrics,
                 children: vec![child.plan_node],
             },
@@ -1072,55 +1370,28 @@ impl PhysicalPlan for LimitExec {
     }
 }
 
+/// The type of `expr` over columns of `schema`, found by evaluating it without any rows.
 fn infer_expr_type(expr: &Expr, schema: &SchemaRef) -> Option<DataType> {
-    match expr {
-        Expr::Column(name) => {
-            if let Ok(idx) = schema.index_of(name) {
-                return Some(schema.field(idx).data_type().clone());
-            }
-            let short = name.rsplit('.').next().unwrap_or(name);
-            schema
-                .fields()
-                .iter()
-                .find(|f| {
-                    let fs = f.name().rsplit('.').next().unwrap_or(f.name());
-                    f.name().eq_ignore_ascii_case(name) || fs.eq_ignore_ascii_case(short)
-                })
-                .map(|f| f.data_type().clone())
+    let values = eval_expr(expr, &RecordBatch::new_empty(schema.clone())).ok()?;
+    Some(values.data_type().clone())
+}
+
+/// The type of the array that `scalars_to_array` makes for `dt`.
+fn rebuilt_type(dt: DataType) -> DataType {
+    use arrow::datatypes::TimeUnit::{Microsecond, Millisecond};
+    match dt {
+        DataType::Boolean | DataType::Int64 | DataType::Float64 => dt,
+        DataType::Timestamp(unit @ (Millisecond | Microsecond), _) => {
+            DataType::Timestamp(unit, None)
         }
-        Expr::Literal(s) => s.data_type().map(|t| t.to_arrow()),
-        Expr::BinaryOp { op, left, right } => match op {
-            crate::expr::BinaryOp::Eq
-            | crate::expr::BinaryOp::Neq
-            | crate::expr::BinaryOp::Lt
-            | crate::expr::BinaryOp::LtEq
-            | crate::expr::BinaryOp::Gt
-            | crate::expr::BinaryOp::GtEq
-            | crate::expr::BinaryOp::And
-            | crate::expr::BinaryOp::Or => Some(DataType::Boolean),
-            _ => {
-                let lt = infer_expr_type(left, schema);
-                let rt = infer_expr_type(right, schema);
-                if matches!(lt, Some(DataType::Float64)) || matches!(rt, Some(DataType::Float64)) {
-                    Some(DataType::Float64)
-                } else {
-                    lt.or(rt)
-                }
-            }
-        },
-        Expr::UnaryNot(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Between { .. } | Expr::InList { .. } => {
-            Some(DataType::Boolean)
-        }
-        Expr::Aggregate { func, .. } => match func {
-            SqlAggFunc::Count => Some(DataType::Int64),
-            _ => Some(DataType::Float64),
-        },
-        Expr::Wildcard => None,
+        _ => DataType::Utf8,
     }
 }
 
 fn scalars_to_array(scalars: &[Scalar], target_dt: &DataType) -> Result<ArrayRef> {
-    use arrow::array::{BooleanBuilder, StringBuilder, TimestampMillisecondBuilder};
+    use arrow::array::{
+        BooleanBuilder, StringBuilder, TimestampMicrosecondArray, TimestampMillisecondBuilder,
+    };
     use arrow::datatypes::TimeUnit;
 
     match target_dt {
@@ -1165,6 +1436,13 @@ fn scalars_to_array(scalars: &[Scalar], target_dt: &DataType) -> Result<ArrayRef
             }
             Ok(Arc::new(b.finish()))
         }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let values = scalars.iter().map(|s| match s {
+                Scalar::TimestampUs(v) => Some(*v),
+                _ => None,
+            });
+            Ok(Arc::new(values.collect::<TimestampMicrosecondArray>()))
+        }
         _ => {
             let mut b = StringBuilder::with_capacity(scalars.len(), scalars.len() * 8);
             for s in scalars {
@@ -1177,11 +1455,6 @@ fn scalars_to_array(scalars: &[Scalar], target_dt: &DataType) -> Result<ArrayRef
             Ok(Arc::new(b.finish()))
         }
     }
-}
-
-#[allow(dead_code)]
-fn _keep_resolve_column_imported(batch: &RecordBatch, name: &str) -> Result<ArrayRef> {
-    resolve_column(batch, name)
 }
 
 #[allow(dead_code)]

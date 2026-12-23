@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
-    Int64Builder, StringArray, StringBuilder, TimestampMillisecondArray,
-    TimestampMillisecondBuilder,
+    Int64Builder, StringArray, StringBuilder, TimestampMicrosecondArray,
+    TimestampMicrosecondBuilder, TimestampMillisecondArray, TimestampMillisecondBuilder,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -17,8 +17,8 @@ use crate::error::{CascadeError, Result};
 
 /// A wrapper around `f64` providing total ordering, `Eq`, and `Hash`.
 ///
-/// Negative zero and positive zero are normalized to `+0.0` for hashing and
-/// equality consistency, and `NaN` values are canonicalized to a single bit pattern.
+/// Negative zero equals positive zero. All `NaN` values are equal, and greater than any
+/// other number.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct OrderedF64(pub f64);
 
@@ -28,14 +28,16 @@ impl OrderedF64 {
         self.0
     }
 
+    /// The value that stands for all those equal to this one: `+0.0` for zeros, and a
+    /// single positive `NaN`. For these, `f64::total_cmp` gives the order of `OrderedF64`.
     #[inline]
-    fn canonical_bits(self) -> u64 {
+    pub fn canonical(self) -> f64 {
         if self.0 == 0.0 {
-            0.0f64.to_bits()
+            0.0
         } else if self.0.is_nan() {
-            f64::NAN.to_bits()
+            f64::NAN
         } else {
-            self.0.to_bits()
+            self.0
         }
     }
 }
@@ -43,7 +45,7 @@ impl OrderedF64 {
 impl PartialEq for OrderedF64 {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.canonical_bits() == other.canonical_bits()
+        self.canonical().to_bits() == other.canonical().to_bits()
     }
 }
 
@@ -59,18 +61,14 @@ impl PartialOrd for OrderedF64 {
 impl Ord for OrderedF64 {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        if (self.0 == 0.0 && other.0 == 0.0) || (self.0.is_nan() && other.0.is_nan()) {
-            Ordering::Equal
-        } else {
-            self.0.total_cmp(&other.0)
-        }
+        self.canonical().total_cmp(&other.canonical())
     }
 }
 
 impl Hash for OrderedF64 {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.canonical_bits().hash(state);
+        self.canonical().to_bits().hash(state);
     }
 }
 
@@ -88,6 +86,7 @@ pub enum ColumnType {
     Float64,
     Utf8,
     TimestampMs,
+    TimestampUs,
 }
 
 impl ColumnType {
@@ -98,6 +97,7 @@ impl ColumnType {
             Self::Float64 => DataType::Float64,
             Self::Utf8 => DataType::Utf8,
             Self::TimestampMs => DataType::Timestamp(TimeUnit::Millisecond, None),
+            Self::TimestampUs => DataType::Timestamp(TimeUnit::Microsecond, None),
         }
     }
 
@@ -108,6 +108,7 @@ impl ColumnType {
             DataType::Float32 | DataType::Float64 => Ok(Self::Float64),
             DataType::Utf8 | DataType::LargeUtf8 => Ok(Self::Utf8),
             DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(Self::TimestampMs),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(Self::TimestampUs),
             other => Err(CascadeError::SchemaMismatch(format!(
                 "unsupported Arrow data type: {other:?}"
             ))),
@@ -116,6 +117,8 @@ impl ColumnType {
 }
 
 /// Dynamically typed scalar value with deterministic ordering and hashing.
+///
+/// A timestamp used as a number is its milliseconds since the epoch, whatever its unit.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Scalar {
@@ -125,6 +128,10 @@ pub enum Scalar {
     Float64(OrderedF64),
     Utf8(String),
     TimestampMs(i64),
+    /// Microseconds since the epoch. Not serializable: the plain number would be read back
+    /// as milliseconds.
+    #[serde(skip)]
+    TimestampUs(i64),
 }
 
 impl Scalar {
@@ -136,6 +143,7 @@ impl Scalar {
             Self::Float64(_) => Some(ColumnType::Float64),
             Self::Utf8(_) => Some(ColumnType::Utf8),
             Self::TimestampMs(_) => Some(ColumnType::TimestampMs),
+            Self::TimestampUs(_) => Some(ColumnType::TimestampUs),
         }
     }
 
@@ -146,6 +154,7 @@ impl Scalar {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int64(v) | Self::TimestampMs(v) => Some(*v),
+            Self::TimestampUs(v) => Some(v.div_euclid(1000)),
             Self::Float64(v) => Some(v.0 as i64),
             _ => None,
         }
@@ -154,6 +163,7 @@ impl Scalar {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Int64(v) | Self::TimestampMs(v) => Some(*v as f64),
+            Self::TimestampUs(v) => Some(*v as f64 / 1000.0),
             Self::Float64(v) => Some(v.0),
             _ => None,
         }
@@ -196,21 +206,22 @@ impl Scalar {
             Self::Null => serde_json::Value::Null,
             Self::Bool(b) => serde_json::Value::Bool(*b),
             Self::Int64(i) | Self::TimestampMs(i) => serde_json::Value::Number((*i).into()),
-            Self::Float64(f) => serde_json::Number::from_f64(f.0)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
+            Self::Float64(OrderedF64(f)) => serde_json::Value::from(*f),
+            Self::TimestampUs(v) => serde_json::Value::from(*v as f64 / 1000.0),
             Self::Utf8(s) => serde_json::Value::String(s.clone()),
         }
     }
 
-    /// Formats the scalar as a canonical string suitable for record keys.
+    /// Formats the scalar as a canonical string suitable for record keys. Equal numbers have
+    /// the same key.
     pub fn to_key_string(&self) -> String {
         match self {
             Self::Null => "null".to_string(),
             Self::Bool(b) => b.to_string(),
             Self::Int64(i) | Self::TimestampMs(i) => i.to_string(),
-            Self::Float64(f) => format!("{}", f.0),
+            Self::Float64(f) => f.canonical().to_string(),
             Self::Utf8(s) => s.clone(),
+            Self::TimestampUs(_) => self.to_string(),
         }
     }
 }
@@ -224,6 +235,16 @@ impl fmt::Display for Scalar {
             Self::Float64(v) => write!(f, "{}", v.0),
             Self::Utf8(s) => write!(f, "{s}"),
             Self::TimestampMs(ts) => write!(f, "{ts}"),
+            Self::TimestampUs(us) => {
+                let (ms, rest) = (us.unsigned_abs() / 1000, us.unsigned_abs() % 1000);
+                let sign = if *us < 0 { "-" } else { "" };
+                write!(f, "{sign}{ms}")?;
+                if rest == 0 {
+                    Ok(())
+                } else {
+                    write!(f, ".{rest:03}")
+                }
+            }
         }
     }
 }
@@ -253,6 +274,14 @@ impl Row {
 
     pub fn get(&self, name: &str) -> Option<&Scalar> {
         self.fields.get(name)
+    }
+
+    /// Whether no field but `key_field` has a value, as in the `before` image of a database
+    /// that logs only the primary key. The other fields may be missing or NULL.
+    pub fn holds_only_key(&self, key_field: &str) -> bool {
+        self.fields
+            .iter()
+            .all(|(name, value)| name == key_field || value.is_null())
     }
 
     pub fn get_i64(&self, name: &str) -> Option<i64> {
@@ -401,7 +430,7 @@ pub fn rows_to_record_batch(schema: &TableSchema, rows: &[Row]) -> Result<Record
                     match row.get(&col.name) {
                         Some(Scalar::Utf8(s)) => builder.append_value(s),
                         Some(Scalar::Null) | None => builder.append_null(),
-                        Some(other) => builder.append_value(other.to_key_string()),
+                        Some(other) => builder.append_value(other.to_string()),
                     }
                 }
                 Arc::new(builder.finish())
@@ -421,6 +450,28 @@ pub fn rows_to_record_batch(schema: &TableSchema, rows: &[Row]) -> Result<Record
                             )));
                         }
                     }
+                }
+                Arc::new(builder.finish())
+            }
+            ColumnType::TimestampUs => {
+                let mut builder = TimestampMicrosecondBuilder::with_capacity(rows.len());
+                for row in rows {
+                    let value = row.get(&col.name).unwrap_or(&Scalar::Null);
+                    let micros = match value {
+                        Scalar::Null => {
+                            builder.append_null();
+                            continue;
+                        }
+                        Scalar::TimestampUs(v) => Some(*v),
+                        Scalar::TimestampMs(v) | Scalar::Int64(v) => v.checked_mul(1000),
+                        _ => None,
+                    };
+                    builder.append_value(micros.ok_or_else(|| {
+                        CascadeError::SchemaMismatch(format!(
+                            "column '{}' expects TimestampUs, got {value:?}",
+                            col.name
+                        ))
+                    })?);
                 }
                 Arc::new(builder.finish())
             }
@@ -452,7 +503,8 @@ pub fn record_batch_to_rows(batch: &RecordBatch) -> Result<Vec<Row>> {
 
 /// Extracts a single `Scalar` value from an Arrow array at `row_idx`.
 pub fn extract_scalar(array: &dyn Array, row_idx: usize) -> Result<Scalar> {
-    if array.is_null(row_idx) {
+    // Arrays of type Null have no null bitmap for `is_null` to look at.
+    if array.is_null(row_idx) || array.data_type() == &DataType::Null {
         return Ok(Scalar::Null);
     }
 
@@ -461,28 +513,33 @@ pub fn extract_scalar(array: &dyn Array, row_idx: usize) -> Result<Scalar> {
             let arr = array
                 .as_any()
                 .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| CascadeError::Arrow(arrow::error::ArrowError::CastError("BooleanArray".into())))?;
+                .ok_or_else(|| {
+                    CascadeError::Arrow(arrow::error::ArrowError::CastError("BooleanArray".into()))
+                })?;
             Ok(Scalar::Bool(arr.value(row_idx)))
         }
         DataType::Int64 => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| CascadeError::Arrow(arrow::error::ArrowError::CastError("Int64Array".into())))?;
+            let arr = array.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
+                CascadeError::Arrow(arrow::error::ArrowError::CastError("Int64Array".into()))
+            })?;
             Ok(Scalar::Int64(arr.value(row_idx)))
         }
         DataType::Float64 => {
             let arr = array
                 .as_any()
                 .downcast_ref::<Float64Array>()
-                .ok_or_else(|| CascadeError::Arrow(arrow::error::ArrowError::CastError("Float64Array".into())))?;
+                .ok_or_else(|| {
+                    CascadeError::Arrow(arrow::error::ArrowError::CastError("Float64Array".into()))
+                })?;
             Ok(Scalar::Float64(OrderedF64(arr.value(row_idx))))
         }
         DataType::Utf8 => {
             let arr = array
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .ok_or_else(|| CascadeError::Arrow(arrow::error::ArrowError::CastError("StringArray".into())))?;
+                .ok_or_else(|| {
+                    CascadeError::Arrow(arrow::error::ArrowError::CastError("StringArray".into()))
+                })?;
             Ok(Scalar::Utf8(arr.value(row_idx).to_string()))
         }
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
@@ -495,6 +552,17 @@ pub fn extract_scalar(array: &dyn Array, row_idx: usize) -> Result<Scalar> {
                     ))
                 })?;
             Ok(Scalar::TimestampMs(arr.value(row_idx)))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .ok_or_else(|| {
+                    CascadeError::Arrow(arrow::error::ArrowError::CastError(
+                        "TimestampMicrosecondArray".into(),
+                    ))
+                })?;
+            Ok(Scalar::TimestampUs(arr.value(row_idx)))
         }
         other => Err(CascadeError::SchemaMismatch(format!(
             "unsupported Arrow array type for scalar extraction: {other:?}"
