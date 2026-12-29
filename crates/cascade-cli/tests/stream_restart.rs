@@ -228,6 +228,44 @@ fn updates_without_a_before_image_need_a_primary_key() -> Result<()> {
 }
 
 #[test]
+fn changes_in_a_later_window_need_a_primary_key() -> Result<()> {
+    let insert = r#"{"op":"c","after":{"id":1,"region":"us","amount":10.0},"ts_ms":1000}"#;
+    let repeated = r#"{"op":"r","after":{"id":1,"region":"us","amount":10.0},"ts_ms":1000}"#;
+    let other = r#"{"op":"c","after":{"id":2,"region":"us","amount":5.0},"ts_ms":2000}"#;
+    let update = r#"{"op":"u","before":{"id":1,"region":"us","amount":10.0},"after":{"id":1,"region":"us","amount":30.0},"ts_ms":25000}"#;
+    let delete = r#"{"op":"d","before":{"id":1,"region":"us","amount":10.0},"ts_ms":25000}"#;
+    let moved = r#"{"op":"c","after":{"id":1,"region":"us","amount":30.0},"ts_ms":25000}"#;
+    let lines = |lines: &[&str]| lines.join("\n") + "\n";
+    // Keeps every window open until the end, so only final rows appear.
+    let extra = ["--out-of-order-ms", "60000"];
+    let with_key = [&extra[..], &["--primary-key", "id"]].concat();
+
+    for change in [update, delete] {
+        let input = lines(&[insert, other, change]);
+        let dir = job(&input)?;
+        let out = stream(dir.path(), &extra)?;
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.contains("--primary-key"), "{err}");
+        // Nothing is left behind, so the same directories can be used with the option.
+        stream_ok(dir.path(), &with_key)?;
+        if change == update {
+            assert_eq!(
+                output(dir.path())?,
+                reference(&lines(&[other, moved]), &extra)?
+            );
+        }
+    }
+
+    // Reading a snapshot again changes nothing.
+    assert_eq!(
+        reference(&lines(&[insert, other, repeated]), &with_key)?,
+        reference(&lines(&[insert, other]), &with_key)?
+    );
+    Ok(())
+}
+
+#[test]
 fn before_images_may_hold_only_the_primary_key() -> Result<()> {
     let lines = |before: [&str; 2]| {
         [

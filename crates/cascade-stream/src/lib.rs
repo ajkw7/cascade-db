@@ -2,7 +2,9 @@
 //! windowed aggregations, late-data handling, and Chandy-Lamport checkpointing.
 
 pub mod checkpoint;
+pub mod log_source;
 pub mod operator;
+pub mod pgoutput;
 pub mod runtime;
 pub mod sink;
 pub mod source;
@@ -15,9 +17,15 @@ pub use checkpoint::{
     CompletedCheckpoint, inspect_checkpoint_root, latest_completed_checkpoint,
     list_completed_checkpoints,
 };
+pub use log_source::{LogSource, LogSourceConfig};
 pub use operator::{
     CdcNormalizerOperator, FilterOperator, OperatorCheckpointMeta, OperatorOutput, StreamOperator,
     WindowAggregateOperator, WindowMetrics, summarize_window_rows,
+};
+pub use pgoutput::{
+    MockPgSlot, PG_EPOCH_OFFSET_US, PgCdcConfig, PgCdcSource, PgColumn, PgLsn, PgOutputDecoder,
+    PgOutputEvent, PgOutputFileSlot, PgOutputFileSource, PgPeekBatch, PgRelation,
+    PgReplicationSlot, PgTupleCol, decode_pg_value, pg_us_to_unix_ms, unix_ms_to_pg_us,
 };
 pub use runtime::{PipelineConfig, PipelineRunStats, StreamPipeline};
 pub use sink::{JsonlSideOutputSink, MemorySink, StreamSink};
@@ -636,6 +644,73 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn normalizer_replaces_a_row_that_is_inserted_again() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut op = CdcNormalizerOperator::new("norm", tmp.path(), LsmConfig::default(), "k")?;
+        for key in [Scalar::Int64(1), Scalar::Int64(0)] {
+            let mut run = |op_kind, v: i64| -> Result<Vec<(CdcOp, Option<i64>)>> {
+                let rec = value_rec(op_kind, key.clone(), Scalar::Int64(v));
+                let recs = op.process_record(0, rec)?.records;
+                Ok(recs
+                    .iter()
+                    .map(|r| (r.op, r.payload.get_i64("v")))
+                    .collect())
+            };
+            assert_eq!(run(CdcOp::Insert, 1)?, [(CdcOp::Insert, Some(1))]);
+            assert_eq!(
+                run(CdcOp::Insert, 2)?,
+                [(CdcOp::UpdateBefore, Some(1)), (CdcOp::Insert, Some(2))]
+            );
+            assert_eq!(run(CdcOp::Delete, 2)?, [(CdcOp::Delete, Some(2))]);
+            assert_eq!(run(CdcOp::Insert, 3)?, [(CdcOp::Insert, Some(3))]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retractions_that_miss_the_window_of_their_row_are_found() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("in.jsonl");
+        let insert = |id: i64, ts: i64| {
+            format!(r#"{{"op":"c","after":{{"id":{id},"k":"a"}},"ts_ms":{ts}}}"#)
+        };
+        let delete = |id: i64, ts: i64| {
+            format!(r#"{{"op":"d","before":{{"id":{id},"k":"a"}},"ts_ms":{ts}}}"#)
+        };
+        let tumbling = WindowAssigner::tumbling(10);
+        let sliding = WindowAssigner::sliding(10, 5);
+        let session = WindowAssigner::session(10);
+        for (assigner, lines, expected) in [
+            (tumbling, vec![insert(1, 0), delete(1, 9)], None),
+            (tumbling, vec![insert(1, 0), delete(1, 10)], Some(10)),
+            // A row from before the start of the input.
+            (tumbling, vec![insert(1, 0), delete(2, 10)], None),
+            // Rows that look the same: the one that was counted there is taken.
+            (
+                tumbling,
+                vec![insert(1, 0), insert(1, 10), delete(1, 11), delete(1, 12)],
+                Some(12),
+            ),
+            (sliding, vec![insert(1, 0), delete(1, 4)], None),
+            (sliding, vec![insert(1, 0), delete(1, 5)], Some(5)),
+            (session, vec![insert(1, 0), delete(1, 9)], None),
+            (session, vec![insert(1, 0), delete(1, 10)], Some(10)),
+            // Another row joins the two times to one session.
+            (
+                session,
+                vec![insert(1, 0), delete(1, 15), insert(2, 8)],
+                None,
+            ),
+        ] {
+            std::fs::write(&path, lines.join("\n"))?;
+            let source = JsonlCdcSource::open("s", &path, "k", "ts_ms")?;
+            let found = source.misplaced_retraction(&assigner);
+            assert_eq!(found.map(|r| r.event_time_ms), expected, "{lines:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn normalizer_retracts_the_stored_row_exactly_once() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -1592,30 +1667,32 @@ mod tests {
 
     #[test]
     fn cdc_normalizer_collapses_legacy_neg_zero_and_zero_rows() -> Result<()> {
-        use cascade_state::LsmStateStore;
-        let tmp = TempDir::new()?;
-        {
-            let mut store = LsmStateStore::open(tmp.path(), LsmConfig::default())?;
-            let neg = value_rec(CdcOp::Insert, float(-0.0), Scalar::Int64(1));
-            let pos = value_rec(CdcOp::Insert, float(0.0), Scalar::Int64(2));
-            store.put("cdc_pk", b"-0", &state::encode_record(&neg)?)?;
-            store.put("cdc_pk", b"0", &state::encode_record(&pos)?)?;
+        for op_kind in [CdcOp::UpdateAfter, CdcOp::Insert] {
+            use cascade_state::LsmStateStore;
+            let tmp = TempDir::new()?;
+            {
+                let mut store = LsmStateStore::open(tmp.path(), LsmConfig::default())?;
+                let neg = value_rec(CdcOp::Insert, float(-0.0), Scalar::Int64(1));
+                let pos = value_rec(CdcOp::Insert, float(0.0), Scalar::Int64(2));
+                store.put("cdc_pk", b"-0", &state::encode_record(&neg)?)?;
+                store.put("cdc_pk", b"0", &state::encode_record(&pos)?)?;
+            }
+
+            let mut op = CdcNormalizerOperator::new("norm", tmp.path(), LsmConfig::default(), "k")?;
+            let out = op
+                .process_record(0, value_rec(op_kind, float(0.0), Scalar::Int64(3)))?
+                .records;
+            // Both legacy rows are retracted and replaced with a single canonical row.
+            assert_eq!(out.len(), 3);
+            assert_eq!(out[0].op, CdcOp::UpdateBefore);
+            assert_eq!(out[1].op, CdcOp::UpdateBefore);
+            assert_eq!(out[2].op, op_kind);
+            assert_eq!(out[2].payload.get_i64("v"), Some(3));
+
+            let store = LsmStateStore::open(tmp.path(), LsmConfig::default())?;
+            assert!(store.get("cdc_pk", b"-0")?.is_none());
+            assert!(store.get("cdc_pk", b"0")?.is_some());
         }
-
-        let mut op = CdcNormalizerOperator::new("norm", tmp.path(), LsmConfig::default(), "k")?;
-        let out = op
-            .process_record(0, value_rec(CdcOp::UpdateAfter, float(0.0), Scalar::Int64(3)))?
-            .records;
-        // Both legacy rows are retracted and replaced with a single canonical row.
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0].op, CdcOp::UpdateBefore);
-        assert_eq!(out[1].op, CdcOp::UpdateBefore);
-        assert_eq!(out[2].op, CdcOp::UpdateAfter);
-        assert_eq!(out[2].payload.get_i64("v"), Some(3));
-
-        let store = LsmStateStore::open(tmp.path(), LsmConfig::default())?;
-        assert!(store.get("cdc_pk", b"-0")?.is_none());
-        assert!(store.get("cdc_pk", b"0")?.is_some());
         Ok(())
     }
 }

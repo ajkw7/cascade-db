@@ -1,22 +1,29 @@
 //! CascadeDB CLI binary — Flink-lite streaming + DuckDB-lite vectorized OLAP engine.
 
+mod log_cmd;
+
+use std::env::VarError;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use cascade_core::durable::replace_and_sync;
 use cascade_core::{AlignmentMode, CascadeError, ColumnSpec, ColumnType, Result, TableSchema};
+use cascade_flight::{DEFAULT_MAX_CONCURRENT_QUERIES, FlightServerConfig, TlsFiles};
+use cascade_log::LogInfo;
 use cascade_olap::{
-    Catalog, ParquetStreamSink, QueryEngine, part_files, retain_part_files, write_rows_to_parquet,
+    Catalog, IcebergStreamSink, ParquetStreamSink, QueryEngine, is_iceberg_table, part_files,
+    reset_iceberg_table, retain_part_files, write_rows_to_parquet,
 };
 use cascade_state::LsmConfig;
 use cascade_stream::{
     AggSpec, CdcNormalizerOperator, JsonlCdcSource, JsonlSideOutputSink, LateDataConfig,
-    LateEmissionMode, MemorySink, PipelineConfig, StreamPipeline, WindowAggregateOperator,
-    WindowAssigner, decode_records, inspect_checkpoint_root, latest_completed_checkpoint,
-    summarize_window_rows,
+    LateEmissionMode, LogSource, LogSourceConfig, MemorySink, PipelineConfig, StreamPipeline,
+    StreamSource, WindowAggregateOperator, WindowAssigner, decode_records, inspect_checkpoint_root,
+    latest_completed_checkpoint, summarize_window_rows,
 };
 
 #[derive(Parser)]
@@ -51,14 +58,33 @@ enum CliWindowKind {
     Session,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliSinkFormat {
+    Parquet,
+    Iceberg,
+}
+
 #[derive(clap::Args)]
 struct StreamArgs {
-    #[arg(long)]
-    input: PathBuf,
+    /// JSONL file to read.
+    #[arg(
+        long,
+        required_unless_present = "input_log",
+        conflicts_with = "input_log"
+    )]
+    input: Option<PathBuf>,
+    /// Log to read instead of a file (see `cascade log`).
+    #[arg(long, requires = "group")]
+    input_log: Option<PathBuf>,
+    /// Consumer group of this job in the log. Each job needs its own.
+    #[arg(long, requires = "input_log")]
+    group: Option<String>,
     #[arg(long)]
     output_parquet: PathBuf,
     #[arg(long)]
     checkpoint_dir: PathBuf,
+    #[arg(long, value_enum, default_value = "parquet")]
+    sink_format: CliSinkFormat,
     #[arg(long, value_enum, default_value = "tumbling")]
     window: CliWindowKind,
     #[arg(long, default_value_t = 10_000)]
@@ -77,8 +103,9 @@ struct StreamArgs {
     checkpoint_every: usize,
     #[arg(long, default_value = "region")]
     key_field: String,
-    /// Field identifying a row. Needed if updates in the input have no `before` image, or if
-    /// `before` images hold only this field; the previous row is then taken from state.
+    /// Field identifying a row. Needed if updates in the input have no `before` image, if
+    /// `before` images hold only this field, or if rows are changed in a later window than the
+    /// one they were counted in; the previous row is then taken from state.
     #[arg(long)]
     primary_key: Option<String>,
     #[arg(long, default_value = "amount")]
@@ -96,18 +123,49 @@ enum Commands {
         #[arg(long, value_enum, default_value = "aligned")]
         mode: CliAlignmentMode,
     },
-    /// Stream a JSONL CDC file through watermarked windows into Parquet files.
+    /// Stream a JSONL CDC file or a log through watermarked windows into Parquet files.
     ///
     /// Running the same command again resumes from the latest checkpoint.
     Stream(Box<StreamArgs>),
-    /// Execute a vectorized SQL query against one or more Parquet tables.
+    /// Execute a vectorized SQL query against one or more Parquet or Iceberg tables.
     Query {
-        /// Table binding in the form `name=path` (file or directory of Parquet files).
+        /// Table binding in the form `name=path` (file, Parquet directory, or Iceberg v2 directory).
         #[arg(long = "table", required = true)]
         tables: Vec<String>,
         #[arg(long)]
         sql: String,
     },
+    /// Serve registered Parquet and Iceberg tables over read-only Apache Arrow Flight SQL.
+    ServeFlight {
+        /// Socket address to listen on (non-loopback requires --auth-token or --allow-unauthenticated).
+        #[arg(long, default_value = "127.0.0.1:50051")]
+        bind: String,
+        /// Table binding in the form `name=path` (file, Parquet directory, or Iceberg v2 directory).
+        #[arg(long = "table", required = true)]
+        tables: Vec<String>,
+        /// Bearer authentication token (falls back to CASCADE_FLIGHT_TOKEN env var). Whitespace
+        /// around it is ignored, and an empty one is an error.
+        #[arg(long)]
+        auth_token: Option<String>,
+        /// Allow binding to a non-loopback address without authentication.
+        #[arg(long, default_value_t = false)]
+        allow_unauthenticated: bool,
+        /// PEM file with the server's certificate chain. Without TLS, tokens and results cross the
+        /// network in clear text.
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM file with the private key of --tls-cert.
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// Queries that may run or have their results in memory at the same time. Results are held
+        /// completely until the client has received them. Further queries get RESOURCE_EXHAUSTED.
+        #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_QUERIES as u32,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        max_concurrent_queries: u32,
+    },
+    /// Create, fill and inspect a partitioned log.
+    #[command(subcommand)]
+    Log(log_cmd::LogCommand),
     /// Inspect retained checkpoints and the shared RocksDB-style SSTable pool.
     InspectCheckpoint {
         #[arg(long)]
@@ -129,8 +187,11 @@ fn run() -> Result<()> {
         Commands::Stream(args) => {
             let StreamArgs {
                 input,
+                input_log,
+                group,
                 output_parquet,
                 checkpoint_dir,
+                sink_format,
                 window,
                 window_size_ms,
                 slide_ms,
@@ -151,23 +212,37 @@ fn run() -> Result<()> {
                 }
                 CliWindowKind::Session => WindowAssigner::session(window_size_ms),
             };
-            let source = JsonlCdcSource::open_with_primary_key(
-                "src-0",
-                &input,
-                &key_field,
-                &ts_field,
-                primary_key.as_deref(),
-            )?;
-            if primary_key.is_none() && source.has_update_without_before() {
-                return Err(CascadeError::Stream(format!(
-                    "{} has updates without a 'before' image; name the field that identifies \
-                     a row with --primary-key",
-                    input.display()
-                )));
-            }
-            let job = serde_json::json!({
-                "input": input.canonicalize()?,
+            let source: Box<dyn StreamSource> = match (&input, &input_log, &group) {
+                (Some(input), _, _) => Box::new(open_jsonl_source(
+                    input,
+                    &key_field,
+                    &ts_field,
+                    primary_key.as_deref(),
+                    &assigner,
+                )?),
+                (None, Some(log_dir), Some(group)) => Box::new(LogSource::open(
+                    "src-0",
+                    LogSourceConfig {
+                        log_dir: log_dir.clone(),
+                        group: group.clone(),
+                        key_field: key_field.clone(),
+                        ts_field: ts_field.clone(),
+                        primary_key: primary_key.clone(),
+                    },
+                )?),
+                _ => {
+                    return Err(CascadeError::Stream(
+                        "either --input or --input-log with --group is needed".to_string(),
+                    ));
+                }
+            };
+            let mut job = serde_json::json!({
+                "input": input.as_ref().or(input_log.as_ref()).map(|p| p.canonicalize()).transpose()?,
                 "output_parquet": std::path::absolute(&output_parquet)?,
+                "sink_format": match sink_format {
+                    CliSinkFormat::Parquet => "parquet",
+                    CliSinkFormat::Iceberg => "iceberg",
+                },
                 "late_output": late_output.as_ref().map(std::path::absolute).transpose()?,
                 "window": assigner,
                 "allowed_lateness_ms": allowed_lateness_ms,
@@ -176,7 +251,11 @@ fn run() -> Result<()> {
                 "value_field": value_field,
                 "ts_field": ts_field,
             });
-            prepare_stream_job(&checkpoint_dir, &input, &output_parquet, job)?;
+            if let Some(log_dir) = &input_log {
+                job["log_id"] = LogInfo::open(log_dir)?.id.into();
+                job["group"] = group.into();
+            }
+            prepare_stream_job(&checkpoint_dir, input.as_deref(), &output_parquet, job)?;
             // Working state only: a checkpoint brings its own copy, and a run without one
             // starts from empty state.
             let state_dir = checkpoint_dir.join("_operator_state");
@@ -208,7 +287,20 @@ fn run() -> Result<()> {
             )?;
 
             let schema = window_output_schema(&key_field);
-            let sink = ParquetStreamSink::new("parquet_sink", &output_parquet, schema, 256)?;
+            let sink: Box<dyn cascade_stream::StreamSink> = match sink_format {
+                CliSinkFormat::Parquet => Box::new(ParquetStreamSink::new(
+                    "parquet_sink",
+                    &output_parquet,
+                    schema,
+                    256,
+                )?),
+                CliSinkFormat::Iceberg => Box::new(IcebergStreamSink::new(
+                    "iceberg_sink",
+                    &output_parquet,
+                    schema,
+                    256,
+                )?),
+            };
             let side_sink: Option<Box<dyn cascade_stream::StreamSink>> = late_output.map(|p| {
                 Box::new(JsonlSideOutputSink::new("late_sink", p))
                     as Box<dyn cascade_stream::StreamSink>
@@ -221,14 +313,8 @@ fn run() -> Result<()> {
                 max_retained_checkpoints: 5,
             };
 
-            let mut pipe = StreamPipeline::new(
-                cfg,
-                vec![Box::new(source)],
-                op,
-                Box::new(sink),
-                side_sink,
-                &checkpoint_dir,
-            )?;
+            let mut pipe =
+                StreamPipeline::new(cfg, vec![source], op, sink, side_sink, &checkpoint_dir)?;
             if let Some(pk) = primary_key {
                 pipe = pipe.with_normalizer(CdcNormalizerOperator::new(
                     "cdc_normalizer",
@@ -257,9 +343,7 @@ fn run() -> Result<()> {
         Commands::Query { tables, sql } => {
             let mut catalog = Catalog::new();
             for spec in tables {
-                let (name, path) = spec.split_once('=').ok_or_else(|| {
-                    CascadeError::QueryExec(format!("invalid --table '{spec}', expected name=path"))
-                })?;
+                let (name, path) = parse_table_binding(&spec)?;
                 catalog.register_path(name, path)?;
             }
             let engine = QueryEngine::new(catalog);
@@ -270,6 +354,41 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Commands::ServeFlight {
+            bind,
+            tables,
+            auth_token,
+            allow_unauthenticated,
+            tls_cert,
+            tls_key,
+            max_concurrent_queries,
+        } => {
+            let bind_addr: SocketAddr = bind.parse().map_err(|e| {
+                CascadeError::Stream(format!("invalid --bind address '{bind}': {e}"))
+            })?;
+            let bindings = tables
+                .iter()
+                .map(|spec| parse_table_binding(spec))
+                .collect::<Result<Vec<_>>>()?;
+            let token = match (auth_token, std::env::var("CASCADE_FLIGHT_TOKEN")) {
+                (Some(token), _) | (None, Ok(token)) => Some(token),
+                (None, Err(VarError::NotPresent)) => None,
+                (None, Err(e)) => {
+                    return Err(CascadeError::Stream(format!("CASCADE_FLIGHT_TOKEN: {e}")));
+                }
+            };
+            let config = FlightServerConfig {
+                bind_addr,
+                auth_token: token,
+                allow_unauthenticated,
+                tls: tls_cert
+                    .zip(tls_key)
+                    .map(|(cert, key)| TlsFiles { cert, key }),
+                max_concurrent_queries: max_concurrent_queries as usize,
+            };
+            cascade_flight::serve_blocking(config, bindings)
+        }
+        Commands::Log(command) => log_cmd::run(command),
         Commands::InspectCheckpoint { dir } => {
             let report = inspect_checkpoint_root(&dir)?;
             println!("Checkpoint root: {}", report.root_dir);
@@ -297,20 +416,65 @@ fn run() -> Result<()> {
     }
 }
 
+/// Parses a `--table name=path` CLI specification.
+fn parse_table_binding(spec: &str) -> Result<(String, PathBuf)> {
+    let (name, path) = spec.split_once('=').ok_or_else(|| {
+        CascadeError::QueryExec(format!("invalid --table '{spec}', expected name=path"))
+    })?;
+    Ok((name.to_string(), PathBuf::from(path)))
+}
+
+/// Opens a JSONL file, and refuses changes in it that need a primary key if there is none.
+fn open_jsonl_source(
+    input: &Path,
+    key_field: &str,
+    ts_field: &str,
+    primary_key: Option<&str>,
+    assigner: &WindowAssigner,
+) -> Result<JsonlCdcSource> {
+    let source =
+        JsonlCdcSource::open_with_primary_key("src-0", input, key_field, ts_field, primary_key)?;
+    if primary_key.is_none() && source.has_update_without_before() {
+        return Err(CascadeError::Stream(format!(
+            "{} has updates without a 'before' image; name the field that identifies a row with \
+             --primary-key",
+            input.display()
+        )));
+    }
+    if primary_key.is_none()
+        && let Some(record) = source.misplaced_retraction(assigner)
+    {
+        return Err(CascadeError::Stream(format!(
+            "{}: an update or delete at ts_ms {} changes a row of key '{}' that was counted in \
+             another window; name the field that identifies a row with --primary-key, so that it \
+             can be taken back there",
+            input.display(),
+            record.event_time_ms,
+            record.key
+        )));
+    }
+    Ok(source)
+}
+
 /// Checks that `checkpoint_dir` and `output_dir` belong to this job, and removes output that
-/// an earlier run left without any checkpoint to resume from.
+/// an earlier run left without any checkpoint to resume from. `input` is the file that is read, if
+/// it is not a log.
 fn prepare_stream_job(
     checkpoint_dir: &Path,
-    input: &Path,
+    input: Option<&Path>,
     output_dir: &Path,
     mut job: serde_json::Value,
 ) -> Result<()> {
     let job_path = checkpoint_dir.join("_stream_job.json");
-    let data = fs::read(input)?;
+    let data = input.map(fs::read).transpose()?;
     let has_checkpoint = latest_completed_checkpoint(checkpoint_dir)?.is_some();
 
     if job_path.exists() {
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&job_path)?)?;
+        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&job_path)?)?;
+        if let Some(saved) = saved.as_object_mut() {
+            // Jobs from before there was a choice.
+            saved.entry("sink_format").or_insert("parquet".into());
+        }
         if let Some(fields) = job.as_object() {
             for (name, value) in fields {
                 if saved.get(name) != Some(value) {
@@ -323,28 +487,37 @@ fn prepare_stream_job(
                 }
             }
         }
-        // Checkpoints store positions in the input, so it may only have grown.
+        // Checkpoints store positions in the input, so it may only have grown. A log cannot
+        // change in any other way.
         let saved_len = saved.get("input_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let saved_crc = saved.get("input_crc32").and_then(|v| v.as_u64());
-        if data.get(..saved_len).map(|d| u64::from(crc32fast::hash(d))) != saved_crc {
+        if let (Some(input), Some(data)) = (input, &data)
+            && data.get(..saved_len).map(|d| u64::from(crc32fast::hash(d))) != saved_crc
+        {
             return Err(CascadeError::Checkpoint(format!(
                 "the input {} was changed since the last run, and can only be appended to; \
                  use a new checkpoint directory and a new output directory",
                 input.display()
             )));
         }
-        if !has_checkpoint {
+        if !has_checkpoint && is_iceberg_table(output_dir) {
+            reset_iceberg_table(output_dir)?;
+        } else if !has_checkpoint {
             retain_part_files(output_dir, &[])?;
         }
-    } else if !has_checkpoint && !part_files(output_dir)?.is_empty() {
+    } else if !has_checkpoint
+        && (is_iceberg_table(output_dir) || !part_files(output_dir)?.is_empty())
+    {
         return Err(CascadeError::Checkpoint(format!(
             "{} contains part files of another run; delete them or use a new output directory",
             output_dir.display()
         )));
     }
 
-    job["input_len"] = data.len().into();
-    job["input_crc32"] = crc32fast::hash(&data).into();
+    if let Some(data) = data {
+        job["input_len"] = data.len().into();
+        job["input_crc32"] = crc32fast::hash(&data).into();
+    }
     fs::create_dir_all(checkpoint_dir)?;
     replace_and_sync(&job_path, &serde_json::to_vec_pretty(&job)?)
 }

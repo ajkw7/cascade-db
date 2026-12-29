@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cascade-core.workspace = true
+cascade-log.workspace = true
 cascade-state.workspace = true
 arrow.workspace = true
 serde.workspace = true

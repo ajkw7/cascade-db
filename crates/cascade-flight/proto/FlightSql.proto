@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package arrow.flight.protocol.sql;
+
+enum SqlInfo {
+  FLIGHT_SQL_SERVER_NAME = 0;
+  FLIGHT_SQL_SERVER_VERSION = 1;
+  FLIGHT_SQL_SERVER_ARROW_VERSION = 2;
+  FLIGHT_SQL_SERVER_READ_ONLY = 3;
+  FLIGHT_SQL_SERVER_SQL = 4;
+  FLIGHT_SQL_SERVER_SUBSTRAIT = 5;
+}
+
+message CommandGetSqlInfo {
+  repeated uint32 info = 1;
+}
+
+message CommandGetCatalogs {}
+
+message CommandGetDbSchemas {
+  optional string catalog = 1;
+  optional string db_schema_filter_pattern = 2;
+}
+
+message CommandGetTables {
+  optional string catalog = 1;
+  optional string db_schema_filter_pattern = 2;
+  optional string table_name_filter_pattern = 3;
+  repeated string table_types = 4;
+  bool include_schema = 5;
+}
+
+message CommandGetTableTypes {}
+
+message CommandStatementQuery {
+  string query = 1;
+  optional bytes transaction_id = 2;
+}
+
+message TicketStatementQuery {
+  bytes statement_handle = 1;
+}
+
+message CommandPreparedStatementQuery {
+  bytes prepared_statement_handle = 1;
+}
+
+message ActionCreatePreparedStatementRequest {
+  string query = 1;
+  optional bytes transaction_id = 2;
+}
+
+message ActionCreatePreparedStatementResult {
+  bytes prepared_statement_handle = 1;
+  bytes dataset_schema = 2;
+  bytes parameter_schema = 3;
+}
+
+message ActionClosePreparedStatementRequest {
+  bytes prepared_statement_handle = 1;
+}
+
+message CommandStatementUpdate {
+  string query = 1;
+  optional bytes transaction_id = 2;
+}
+
+message CommandPreparedStatementUpdate {
+  bytes prepared_statement_handle = 1;
+}

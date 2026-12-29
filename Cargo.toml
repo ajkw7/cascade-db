@@ -2,9 +2,11 @@
 resolver = "2"
 members = [
     "crates/cascade-core",
+    "crates/cascade-log",
     "crates/cascade-state",
     "crates/cascade-stream",
     "crates/cascade-olap",
+    "crates/cascade-flight",
     "crates/cascade-cli",
 ]
 
@@ -26,9 +28,11 @@ chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
 
 cascade-core = { path = "crates/cascade-core" }
+cascade-log = { path = "crates/cascade-log" }
 cascade-state = { path = "crates/cascade-state" }
 cascade-stream = { path = "crates/cascade-stream" }
 cascade-olap = { path = "crates/cascade-olap" }
+cascade-flight = { path = "crates/cascade-flight" }
 
 [workspace.lints.rust]
 warnings = "deny"

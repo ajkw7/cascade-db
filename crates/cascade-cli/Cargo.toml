@@ -10,9 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 cascade-core.workspace = true
+cascade-log.workspace = true
 cascade-state.workspace = true
 cascade-stream.workspace = true
 cascade-olap.workspace = true
+cascade-flight.workspace = true
 arrow.workspace = true
 parquet.workspace = true
 clap.workspace = true

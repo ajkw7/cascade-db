@@ -1,0 +1,33 @@
+[package]
+name = "cascade-flight"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+# For compacting dictionaries, which `arrow` does not export.
+arrow-select = "60"
+cascade-core.workspace = true
+cascade-olap.workspace = true
+bytes = "1"
+# The trait of response bodies, which tonic does not export completely.
+http-body = "1"
+prost = "0.13"
+prost-types = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "tls"] }
+
+[build-dependencies]
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+tonic-build = { version = "0.12", default-features = false, features = ["transport", "prost"] }
+
+[dev-dependencies]
+cascade-stream.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

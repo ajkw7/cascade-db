@@ -179,6 +179,9 @@ pub struct CompletedCheckpoint {
     pub timestamp_ms: i64,
     pub mode: AlignmentMode,
     pub source_offsets: BTreeMap<String, u64>,
+    /// For sources that an offset alone does not bring back, see `StreamSource::checkpoint_state`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_states: BTreeMap<String, Vec<u8>>,
     pub operators: BTreeMap<String, OperatorCheckpointMeta>,
     pub sink_states: BTreeMap<String, Vec<u8>>,
     pub side_output_states: BTreeMap<String, Vec<u8>>,

@@ -9,6 +9,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use cascade_core::{CascadeError, Result};
 
+use crate::iceberg_sink::{is_iceberg_table, read_iceberg_table};
 use crate::parquet_sink::committed_files;
 
 /// The type that the engine uses for a Parquet column of type `dt`. Narrow numbers are widened,
@@ -105,14 +106,56 @@ impl Catalog {
         Ok(())
     }
 
+    /// Registers an Apache Iceberg v2 table directory, reading only the committed snapshot's
+    /// Parquet data files referenced via `metadata/version-hint.text`.
+    pub fn register_iceberg_dir(
+        &mut self,
+        name: impl Into<String>,
+        dir: impl AsRef<Path>,
+    ) -> Result<()> {
+        let dir = dir.as_ref();
+        let (iceberg_schema, paths) = read_iceberg_table(dir)?;
+        if paths.is_empty() {
+            let schema = engine_schema(&iceberg_schema);
+            self.tables.insert(
+                name.into().to_lowercase(),
+                TableSource::InMemory {
+                    batches: Vec::new(),
+                    schema,
+                },
+            );
+            return Ok(());
+        }
+        for path in &paths {
+            if !path.is_file() {
+                return Err(CascadeError::QueryExec(format!(
+                    "Iceberg data file '{}' is missing",
+                    path.display()
+                )));
+            }
+        }
+        let file = File::open(&paths[0])?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let schema = engine_schema(builder.schema());
+        self.tables.insert(
+            name.into().to_lowercase(),
+            TableSource::ParquetFiles { paths, schema },
+        );
+        Ok(())
+    }
+
     /// Registers the Parquet files in `dir`. In the output directory of a stream, these are the
-    /// ones that it has committed so far.
+    /// ones that it has committed so far. If `dir` contains `metadata/version-hint.text`, it is
+    /// registered as an Iceberg v2 table.
     pub fn register_parquet_dir(
         &mut self,
         name: impl Into<String>,
         dir: impl AsRef<Path>,
     ) -> Result<()> {
         let dir = dir.as_ref();
+        if is_iceberg_table(dir) {
+            return self.register_iceberg_dir(name, dir);
+        }
         let mut paths = Vec::new();
         let committed = committed_files(dir)?;
         let kind = match committed {

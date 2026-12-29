@@ -65,7 +65,8 @@ pub trait StreamOperator {
 
 /// Normalizes upsert-only CDC streams (`+U` without `-U`) into full retraction pairs (`-U`, `+U`)
 /// by storing the latest record per primary key in an LSM state backend. `-U` and `-D` records
-/// are replaced by the stored row, so their own image may hold only the primary key.
+/// are replaced by the stored row, so their own image may hold only the primary key. An insert of
+/// a row that is already stored replaces it, too.
 pub struct CdcNormalizerOperator {
     id: String,
     state_dir: PathBuf,
@@ -131,7 +132,10 @@ impl StreamOperator for CdcNormalizerOperator {
         })?;
         let pk = self.stored_key(pk_value)?;
         let both_zeros = is_zero(Some(pk_value))
-            && self.store.get(CF_CDC_PK, NEGATIVE_ZERO.as_bytes())?.is_some()
+            && self
+                .store
+                .get(CF_CDC_PK, NEGATIVE_ZERO.as_bytes())?
+                .is_some()
             && self.store.get(CF_CDC_PK, b"0")?.is_some();
         let mut out = OperatorOutput::default();
 
@@ -173,22 +177,19 @@ impl StreamOperator for CdcNormalizerOperator {
                     // Collapse legacy "-0" and "0" rows into one canonical "0" row.
                     for legacy_key in [NEGATIVE_ZERO.as_bytes(), b"0".as_slice()] {
                         if let Some(prev_bytes) = self.store.get(CF_CDC_PK, legacy_key)? {
-                            if record.op == CdcOp::UpdateAfter {
-                                let mut prev = decode_record(&prev_bytes)?;
-                                prev.op = CdcOp::UpdateBefore;
-                                prev.sequence_id = self.next_seq;
-                                self.next_seq += 1;
-                                out.records.push(prev);
-                            }
+                            let mut prev = decode_record(&prev_bytes)?;
+                            prev.op = CdcOp::UpdateBefore;
+                            prev.sequence_id = self.next_seq;
+                            self.next_seq += 1;
+                            out.records.push(prev);
                             self.store.delete(CF_CDC_PK, legacy_key)?;
                         }
                     }
                     let encoded = encode_record(&record)?;
                     self.store.put(CF_CDC_PK, b"0", &encoded)?;
                 } else {
-                    if record.op == CdcOp::UpdateAfter
-                        && let Some(prev_bytes) = self.store.get(CF_CDC_PK, pk.as_bytes())?
-                    {
+                    // Snapshots that are taken again insert rows that are already there.
+                    if let Some(prev_bytes) = self.store.get(CF_CDC_PK, pk.as_bytes())? {
                         // Keep the key and event time under which the old row was counted.
                         let mut prev = decode_record(&prev_bytes)?;
                         prev.op = CdcOp::UpdateBefore;

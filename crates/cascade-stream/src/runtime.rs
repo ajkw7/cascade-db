@@ -161,8 +161,12 @@ impl StreamPipeline {
         };
 
         let mut source_offsets = BTreeMap::new();
-        for src in &self.sources {
+        let mut source_states = BTreeMap::new();
+        for src in &mut self.sources {
             source_offsets.insert(src.id().to_string(), src.current_offset());
+            if let Some(state) = src.checkpoint_state()? {
+                source_states.insert(src.id().to_string(), state);
+            }
         }
 
         let num_inputs = self.sources.len();
@@ -217,6 +221,7 @@ impl StreamPipeline {
             timestamp_ms: now_ms,
             mode: self.config.checkpoint_mode,
             source_offsets,
+            source_states,
             operators,
             sink_states,
             side_output_states,
@@ -231,6 +236,10 @@ impl StreamPipeline {
         if let Some(side) = &mut self.side_sink {
             side.on_checkpoint_committed(checkpoint_id)?;
         }
+        for src in &mut self.sources {
+            let committed_offset = committed.source_offsets.get(src.id()).copied().unwrap_or(0);
+            src.on_checkpoint_committed(checkpoint_id, committed_offset)?;
+        }
         self.stats.checkpoints_completed += 1;
         self.stats.last_checkpoint_id = Some(committed.checkpoint_id);
         Ok(committed)
@@ -244,7 +253,8 @@ impl StreamPipeline {
 
         for src in &mut self.sources {
             if let Some(&offset) = ckpt.source_offsets.get(src.id()) {
-                src.restore_offset(offset)?;
+                let state = ckpt.source_states.get(src.id()).map(Vec::as_slice);
+                src.restore(offset, state)?;
             }
         }
 

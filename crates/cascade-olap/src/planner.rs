@@ -8,7 +8,7 @@ use cascade_core::{CascadeError, Result, Scalar, extract_scalar};
 
 use crate::bind::{Binder, BoundTable};
 use crate::catalog::{Catalog, TableSource};
-use crate::expr::Expr;
+use crate::expr::{Expr, SqlAggFunc};
 use crate::physical::{
     DEFAULT_VECTOR_SIZE, DerivedTableExec, DistinctExec, FilterExec, HashAggregateExec,
     HashJoinExec, LimitExec, MemoryScanExec, OffsetExec, ParquetScanExec, PhysicalAggExpr,
@@ -81,6 +81,33 @@ impl QueryEngine {
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size.max(1);
         self
+    }
+
+    /// Plans `sql` without scanning table rows and returns the output Arrow schema.
+    pub fn plan_schema(&self, sql: &str) -> Result<SchemaRef> {
+        match parse_sql(sql)? {
+            SqlStatement::Select(query)
+            | SqlStatement::Explain {
+                analyze: true,
+                query,
+            } => {
+                let mut subqueries = Subqueries::new(false);
+                let (plan, _) = self.build_plan(&query, None, &mut subqueries)?;
+                Ok(plan.schema())
+            }
+            SqlStatement::Explain {
+                analyze: false,
+                query,
+            } => {
+                let mut subqueries = Subqueries::new(false);
+                let _ = self.build_plan(&query, None, &mut subqueries)?;
+                Ok(Arc::new(Schema::new(vec![Field::new(
+                    "plan",
+                    arrow::datatypes::DataType::Utf8,
+                    false,
+                )])))
+            }
+        }
     }
 
     pub fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
@@ -253,6 +280,24 @@ impl QueryEngine {
                 })
             })
         };
+
+        // HAVING on its own makes all rows one group, too.
+        if query.having.is_some() && query.group_by.is_empty() && agg_exprs.is_empty() {
+            if has_wildcard {
+                return Err(CascadeError::QueryExec(
+                    "SELECT * cannot be combined with HAVING without GROUP BY; use WHERE to \
+                     filter rows"
+                        .to_string(),
+                ));
+            }
+            // Batches without columns would lose the row of the group.
+            let count = Expr::Aggregate {
+                func: SqlAggFunc::Count,
+                distinct: false,
+                arg: None,
+            };
+            collect_aggs(&count, &mut agg_exprs, &mut seen_aggs);
+        }
 
         let is_agg = !query.group_by.is_empty() || !agg_exprs.is_empty();
         if is_agg {

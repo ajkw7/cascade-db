@@ -1,8 +1,10 @@
 //! DuckDB-lite vectorized columnar OLAP engine over Apache Arrow and Parquet.
 
+pub mod avro_ocf;
 mod bind;
 pub mod catalog;
 pub mod expr;
+pub mod iceberg_sink;
 pub mod parquet_sink;
 pub mod physical;
 pub mod planner;
@@ -12,6 +14,10 @@ mod subquery;
 
 pub use catalog::{Catalog, TableSource};
 pub use expr::{BinaryOp, Expr, SqlAggFunc, eval_expr, eval_predicate};
+pub use iceberg_sink::{
+    IcebergDataFileMeta, IcebergStreamSink, iceberg_arrow_schema, is_iceberg_table,
+    normalize_iceberg_path, read_iceberg_table, reset_iceberg_table, write_iceberg_parquet,
+};
 pub use parquet_sink::{
     ParquetStreamSink, default_parquet_props, part_files, retain_part_files,
     write_batches_to_parquet, write_rows_to_parquet,
@@ -909,6 +915,23 @@ mod tests {
             assert!(engine.execute_sql(sql).is_err(), "{sql}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn having_without_group_by_makes_one_group() -> Result<()> {
+        check(&[
+            ("SELECT 1 AS one FROM t HAVING 1 = 1", "1"),
+            ("SELECT 1 AS one FROM t HAVING 1 = 2", ""),
+            ("SELECT 1 AS one FROM t WHERE id > 99 HAVING 1 = 1", "1"),
+            ("SELECT 1 AS one FROM t HAVING COUNT(*) > 5", "1"),
+            ("SELECT COUNT(*) FROM t HAVING 1 = 1", "6"),
+        ])?;
+        check_errors(&[
+            "SELECT id FROM t HAVING id > 2",
+            "SELECT 1 FROM t HAVING id > 2",
+            "SELECT * FROM t HAVING id > 2",
+            "SELECT * FROM t HAVING 1 = 1",
+        ])
     }
 
     #[test]
